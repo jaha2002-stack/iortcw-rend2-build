@@ -1,0 +1,30 @@
+name: Publish verified PERF-01 Clean Production
+on:
+  push:
+    branches: [release/dw-perf01-clean-production-20261129]
+    paths: ['.github/workflows/DW_PERF01_PUBLISH_VERIFIED.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify existing draft and immutable audited artifact, then publish
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          gh api "$api/actions/runs/46240387467/artifacts" | jq -e 'any(.artifacts[]; .id==15301592298 and .name=="DarkWolf_Rend2_PERF01_Clean_Production" and (.expired|not))'
+          gh run download 46240387467 -R "$GITHUB_REPOSITORY" -n DarkWolf_Rend2_PERF01_Clean_Production -D dist
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          jq -e '.promotion_commit=="3f59dbb0ce210a205b72da845661873872189086" and .promotion_run==46240387467 and .tested_build_run==46239348261 and .runtime_recompiled==false and .approval.criteria_passed==10 and (.runtime_files_byte_identical|length)==30' dist/PRODUCTION_MANIFEST.json
+          release="$api/releases/462170096"
+          gh api "$release" | jq -e '.tag_name=="darkwolf-perf01-clean-production-20261129" and .target_commitish=="3f59dbb0ce210a205b72da845661873872189086" and .draft and (.assets|length)==5'
+          for f in dist/*; do
+            expected="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            gh api "$release" | jq -e --arg n "$(basename "$f")" --arg d "$expected" 'any(.assets[]; .name==$n and .digest==$d and .state=="uploaded")'
+          done
+          gh api --method PATCH "$release" -F draft=false -F prerelease=false -f make_latest=true --jq .html_url
+          gh api "$release" | jq -e '(.draft or .prerelease)|not'
