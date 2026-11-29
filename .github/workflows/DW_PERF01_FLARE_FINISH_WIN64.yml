@@ -1,0 +1,234 @@
+name: DarkWolf PERF-01 Flare Finish Win64 Test
+
+on:
+  push:
+    branches:
+      - fix/dw-perf01-flare-finish-20261129
+    paths:
+      - '.github/workflows/DW_PERF01_FLARE_FINISH_WIN64.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: darkwolf-perf01-flare-finish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Verify exact Production Run 45990828104
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/45990828104" | jq -e '
+            .status == "completed" and .conclusion == "success" and
+            .head_sha == "77de4465581e9e104a6110a3cb97a37ee5a3d602"'
+          mkdir incoming
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/darkwolf-localvol-lamp-coverage-clean-production-20261127"
+          curl -fLsS --retry 3 --max-time 75 "$base/DarkWolf_Rend2_LocalVol_Lamp_Coverage_Clean_Production_Win64.zip" -o incoming/base.zip
+          curl -fLsS --retry 3 --max-time 75 "$base/DarkWolf_Rend2_LocalVol_Lamp_Coverage_Exact_Renderer_Source.tar.gz" -o incoming/source.tar.gz
+          cat <<'SUMS' | sha256sum -c
+          1cdf83aed0a0d740b028a62797fce3238d8e02cddff793845505ead9656ebacb  incoming/base.zip
+          c0a30c1f1b43f2e0c87bf06e947bc10dcad061f7498858298aef25190a59c89b  incoming/source.tar.gz
+          SUMS
+          mkdir source
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+
+      - name: Apply exactly one guarded flare synchronization fix
+        run: |
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import difflib
+          p = Path('source/SP/code/rend2/tr_flares.c')
+          old = p.read_bytes()
+          before = (b'\t\t// doing a readpixels is as good as doing a glFinish(), so\n'
+                    b'\t\t// don\'t bother with another sync\n'
+                    b'\t\tglState.finishCalled = qfalse;\n')
+          after = (b'\t\t// Do not re-enable an explicit GPU wait when r_finish is off.\n'
+                   b'\t\tif (r_finish->integer != 0)\n'
+                   b'\t\t\tglState.finishCalled = qfalse;\n')
+          assert old.count(before) == 1, 'Expected exact baseline hunk'
+          new = old.replace(before, after, 1)
+          p.write_bytes(new)
+          diff = ''.join(difflib.unified_diff(old.decode().splitlines(True),
+              new.decode().splitlines(True), fromfile='a/SP/code/rend2/tr_flares.c',
+              tofile='b/SP/code/rend2/tr_flares.c'))
+          Path('PERF01.patch').write_text(diff)
+          print(diff)
+          PY
+
+      - name: Install the approved Win64 toolchain
+        timeout-minutes: 7
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
+            build-essential git jq unzip zip file glslang-tools \
+            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64
+
+      - name: Verify existing sun, point-light and LocalVol shader invariants
+        run: |
+          python3 -B integration/forcesun-transition/check.py source
+          python3 -B integration/sun-volumetric-edge/check-shaders.py source
+          python3 -B integration/localvol-lamps/check-shaders.py source
+
+      - name: Compile Win64 with the accepted MinGW release configuration
+        run: |
+          mkdir -p logs
+          make -C source/SP -j4 release VERSION=1.51d-SP_DarkWolf-Lamp-Control-V12-Exact-Visible \
+            PLATFORM=mingw32 ARCH=x86_64 BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 \
+            BUILD_GAME_QVM=0 BUILD_BASEGAME=1 BUILD_RENDERER_REND2=1 USE_RENDERER_DLOPEN=1 \
+            CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix \
+            WINDRES=x86_64-w64-mingw32-windres > logs/win64.log 2>&1 \
+            || { tail -150 logs/win64.log; exit 1; }
+
+      - name: Verify only tr_flares.c changed and package only the new renderer
+        run: |
+          python3 -B - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import json, os, sys
+          sys.path.insert(0, 'integration/localvol-production')
+          from prepare import (digest, unpack, checksum_index, inspect_configs,
+              inspect_binaries, write_zip, RUNTIME_SUFFIXES, VOLUMETRIC_SHADERS)
+          src = Path('source')
+          index = (src / 'SOURCE_SHA256SUMS.txt').read_bytes()
+          assert digest(index) == 'c302ebf4887a78d3dae719b39f3636ad01775e483f4474c451e645ddd2a91715'
+          indexed = {n: h for h, n in (line.split('  ', 1) for line in index.decode().splitlines())}
+          changed = {n for n, h in indexed.items() if digest((src / n).read_bytes()) != h}
+          assert changed == {'SP/code/rend2/tr_flares.c'}, changed
+          source_paths = {p.relative_to(src).as_posix() for p in (src / 'SP').rglob('*')
+                          if p.is_file() and 'build' not in p.relative_to(src / 'SP').parts}
+          assert source_paths == indexed.keys(), source_paths ^ indexed.keys()
+          base = unpack(Path('incoming/base.zip'))
+          assert base['SHA256SUMS.txt'] == checksum_index({n: d for n, d in base.items() if n != 'SHA256SUMS.txt'})
+          production = json.loads(base['PRODUCTION_MANIFEST.json'])
+          assert production['promotion_run'] == 45990828104
+          assert production['promotion_commit'] == '77de4465581e9e104a6110a3cb97a37ee5a3d602'
+          runtime = {n: d for n, d in base.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}
+          assert len(runtime) == 30
+          inspect_configs(runtime)
+          name = 'renderer_sp_rend2_x64.dll'
+          renderer = (src / 'SP/build/release-mingw32-x86_64' / name).read_bytes()
+          assert renderer != runtime[name]
+          for shader in VOLUMETRIC_SHADERS:
+              data = (src / f'SP/code/rend2/glsl/{shader}.glsl').read_bytes()
+              assert b''.join(line.rstrip() + b'\n' for line in data.splitlines()) in renderer, shader
+          expected = production['binary_and_import_audit']
+          expected[name]['sha256'] = digest(renderer)
+          runtime[name] = renderer
+          with TemporaryDirectory() as tmp:
+              inspect_binaries(Path(tmp), runtime, {'architecture_and_imports': expected})
+          assert {n for n, data in runtime.items() if data != base[n]} == {name}
+          files = dict(base)
+          files.update(runtime)
+          files['docs/BASE_PRODUCTION_MANIFEST.json'] = files.pop('PRODUCTION_MANIFEST.json')
+          files['docs/BASE_PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md'] = files.pop('PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md')
+          files['PERF01.patch'] = Path('PERF01.patch').read_bytes()
+          files['PERF01_TEST_MANIFEST.json'] = (json.dumps({
+              'status': 'TEST_ONLY_NOT_PRODUCTION',
+              'base_run': 45990828104,
+              'base_commit': '77de4465581e9e104a6110a3cb97a37ee5a3d602',
+              'test_run': os.environ['GITHUB_RUN_ID'],
+              'test_commit': os.environ['GITHUB_SHA'],
+              'changed_source_files': sorted(changed),
+              'changed_runtime_files': [name],
+              'renderer_sha256': digest(renderer),
+              'patch_sha256': digest(files['PERF01.patch']),
+              'unchanged_runtime_sha256': {n: digest(d) for n, d in runtime.items() if n != name},
+          }, indent=2) + '\n').encode()
+          files['PERF01_README_RU.md'] = (
+              '# DarkWolf PERF-01 — тест, не Production\n\n'
+              'Основа: Run 45990828104. Изменён только renderer_sp_rend2_x64.dll. '
+              'При r_finish=0 проверка Flares больше не сбрасывает finishCalled. '
+              'Сами проверки глубины, световые короны, тени и шейдеры не изменены. '
+              'При r_finish!=0 поведение сохранено. Блокирующий glReadPixels пока сохранён.\n\n'
+              'Сохраните резервную копию исходной DLL. Установите тестовую DLL в отдельную '
+              'копию игры, не меняйте настройки. Проверьте r_finish 0 в консоли. '
+              'Сравните Escape1, Crypt1, Factory, Rocket с базовой сборкой: '
+              'плавность, лампы, факелы, тени и световые короны. При дефектах верните '
+              'исходную DLL. Windows gameplay должен подтвердить владелец.\n'
+          ).encode()
+          files['SHA256SUMS.txt'] = checksum_index({n: data for n, data in files.items() if n != 'SHA256SUMS.txt'})
+          out = Path('dist/DarkWolf_Rend2_PERF01_Flare_Finish_Test_Win64.zip')
+          out.parent.mkdir()
+          write_zip(out, files, root=out.stem)
+          out.with_suffix('.zip.sha256').write_text(f'{digest(out.read_bytes())}  {out.name}\n')
+          print('PASS: one changed source file, one changed runtime DLL, 29 unchanged runtime files and unchanged embedded volumetric shaders')
+          PY
+          (cd dist && sha256sum -c *.zip.sha256)
+
+      - name: Upload verified test ZIP and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_PERF01_Flare_Finish_Test_Win64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload compiler log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_PERF01_Flare_Finish_Build_Log
+          path: logs/win64.log
+          if-no-files-found: ignore
+
+  release:
+    needs: build
+    if: github.repository == 'jaha2002-stack/iortcw-rend2-build' && github.ref == 'refs/heads/fix/dw-perf01-flare-finish-20261129'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-perf01-flare-finish-test-20261129
+    steps:
+      - name: Verify assets and publish a separate test release
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name DarkWolf_Rend2_PERF01_Flare_Finish_Test_Win64 --dir dist
+          cd dist
+          sha256sum -c *.zip.sha256
+          api="repos/$GITHUB_REPOSITORY/releases"
+          release_id="$(gh api "$api?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) | .id')"
+          if [[ -z "$release_id" ]]; then
+            release_id="$(gh api --method POST "$api" \
+              -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" -F draft=true -F prerelease=true \
+              -f name='DarkWolf Rend2 — PERF-01 Flare Finish Test (Win64)' \
+              -f body='Test-only PERF-01 from exact Production Run 45990828104. Only flare-induced reactivation of glFinish with r_finish=0 is changed. No changes to shaders, light visibility, shadows, configs or engine. Renderer DLL only. Windows gameplay acceptance pending.' \
+              --jq .id)"
+          fi
+          release="$api/$release_id"
+          gh api "$release" | jq -e --arg tag "$TAG" --arg commit "$GITHUB_SHA" '
+            .tag_name == $tag and .target_commitish == $commit and .draft'
+          for file in *; do
+            expected="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            actual="$(gh api "$release" | jq -r --arg name "$file" '.assets[] | select(.name == $name) | .digest')"
+            if [[ -z "$actual" ]]; then
+              for attempt in 1 2 3; do
+                if gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY"; then
+                  break
+                fi
+                sleep 3
+              done
+            fi
+            gh api "$release" | jq -e --arg name "$file" --arg checksum "$expected" '
+              any(.assets[]; .name == $name and .state == "uploaded" and .digest == $checksum)'
+          done
+          gh api --method PATCH "$release" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
