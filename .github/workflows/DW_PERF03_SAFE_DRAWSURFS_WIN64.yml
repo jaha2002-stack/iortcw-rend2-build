@@ -1,0 +1,586 @@
+name: DarkWolf PERF-03 Safe DrawSurfs Win64 Test
+
+on:
+  push:
+    branches:
+      - fix/dw-perf03-safe-drawsurfs-20261129
+    paths:
+      - '.github/workflows/DW_PERF03_SAFE_DRAWSURFS_WIN64.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: darkwolf-perf03-safe-drawsurfs-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Verify published protected PERF-04A Production
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          gh api "$api/actions/runs/46241827534" | jq -e '.conclusion=="success" and .head_sha=="f1509ccaeb208c0ecf25bb5b228c26b6d58a0a02"'
+          gh api "$api/releases/462193978" | jq -e '.tag_name=="darkwolf-perf04a-clean-production-20261129" and .target_commitish=="f1509ccaeb208c0ecf25bb5b228c26b6d58a0a02" and (.draft or .prerelease|not)'
+          mkdir incoming
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/darkwolf-perf04a-clean-production-20261129"
+          curl -fLsS --retry 3 "$base/DarkWolf_Rend2_PERF04A_Clean_Production_Win64.zip" -o incoming/base.zip
+          curl -fLsS --retry 3 "$base/DarkWolf_Rend2_PERF04A_Exact_Renderer_Source.tar.gz" -o incoming/source.tar.gz
+          cat <<'SUMS' | sha256sum -c
+          b8f52cc010fbd756b622f277311fcbd6d16731d51fe487d3846042913a543615  incoming/base.zip
+          63f6f294bb190bd6c00e3783060d954d8ac01ac012b1c57e97862db6c5a09acb  incoming/source.tar.gz
+          SUMS
+          mkdir source
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+
+      - name: Audit and apply only safe draw-surface storage patch
+        run: |
+          grep -RnE 'MAX_DRAWSURFS|DRAWSURF_MASK|backEndData->drawSurfs|R_InitNextFrame\(' source/SP/code/rend2 --include='*.c' --include='*.h' --include='*.inc' || true
+          cat > PERF03.patch <<'PATCH'
+          diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+          --- a/SP/code/rend2/tr_init.c
+          +++ b/SP/code/rend2/tr_init.c
+          @@ -2631,9 +2631,10 @@ void RE_Shutdown( qboolean destroyWindow ) {
+           			FBO_Shutdown();
+           		R_DeleteTextures();
+           		R_ShutdownVaos();
+           		GLSL_ShutdownGPUShaders();
+           	}
+           
+          +	R_ResetDrawSurfStorage(qtrue);
+           	R_DoneFreeType();
+           
+           	// shut down platform specific OpenGL stuff
+          diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+          --- a/SP/code/rend2/tr_local.h
+          +++ b/SP/code/rend2/tr_local.h
+          @@ -1620,7 +1620,6 @@ extern refimport_t ri;
+           #define	MAX_SKINS				1024
+           
+           
+          -#define	MAX_DRAWSURFS			0x10000
+          -#define	DRAWSURF_MASK			(MAX_DRAWSURFS-1)
+          +#define	INITIAL_DRAWSURFS		0x10000
+           
+           /*
+          @@ -3232,6 +3231,8 @@ SCENE GENERATION
+           */
+           
+           void R_InitNextFrame( void );
+          +void R_ResetDrawSurfStorage(qboolean shutdown);
+          +drawSurf_t *R_DrawSurfStorage(void);
+           
+           void RE_ClearScene( void );
+           void RE_AddRefEntityToScene( const refEntity_t *ent );
+          @@ -3486,7 +3487,7 @@ typedef enum {
+           // all of the information needed by the back end must be
+           // contained in a backEndData_t
+           typedef struct {
+          -	drawSurf_t	drawSurfs[MAX_DRAWSURFS];
+          +	drawSurf_t	drawSurfs[INITIAL_DRAWSURFS];
+           	dlight_t	dlights[MAX_DLIGHTS];
+           	corona_t	coronas[MAX_CORONAS];	//----(SA)
+           	trRefEntity_t	entities[MAX_REFENTITIES];
+          diff --git a/SP/code/rend2/tr_main.c b/SP/code/rend2/tr_main.c
+          --- a/SP/code/rend2/tr_main.c
+          +++ b/SP/code/rend2/tr_main.c
+          @@ -35,6 +35,7 @@ If you have questions concerning this license or the applicable additional terms
+           
+           #include "tr_local.h"
+           
+          +#include <limits.h>
+           #include <string.h> // memcpy
+           
+           trGlobals_t tr;
+          @@ -1623,13 +1624,21 @@ R_Radix
+           /* RC2-01: one histogram traversal, stable LSD order, no passes for constant bytes. */
+           static void R_RadixSort(drawSurf_t *source, int size)
+           {
+          -    static drawSurf_t scratch[MAX_DRAWSURFS];
+          +    static drawSurf_t scratch[INITIAL_DRAWSURFS];
+          +    drawSurf_t *largeScratch = NULL;
+               int count[4][256] = {{0}};
+               int index[256];
+               int i, pass, bucket;
+               drawSurf_t *from = source, *to = scratch, *swap;
+               if (size < 2)
+                   return;
+          +    if (size > ARRAY_LEN(scratch))
+          +    {
+          +        largeScratch = malloc((size_t)size * sizeof(*largeScratch));
+          +        if (!largeScratch)
+          +            ri.Error(ERR_DROP, "Could not allocate sort storage for %d draw surfaces", size);
+          +        to = largeScratch;
+          +    }
+               for (i = 0; i < size; ++i)
+               {
+                   unsigned int key = source[i].sort;
+          @@ -1654,10 +1663,67 @@ static void R_RadixSort(drawSurf_t *source, int size)
+               }
+               if (from != source)
+                   Com_Memcpy(source, from, size * sizeof(*source));
+          +    if (largeScratch)
+          +        free(largeScratch);
+           }
+           
+           //==========================================================================================
+           
+          +typedef struct drawSurfBuffer_s {
+          +	struct drawSurfBuffer_s *previous;
+          +	int capacity;
+          +	drawSurf_t surfaces[];
+          +} drawSurfBuffer_t;
+          +
+          +static drawSurfBuffer_t *s_drawSurfBuffer;
+          +
+          +void R_ResetDrawSurfStorage(qboolean shutdown) {
+          +	// Draw commands and the portal's parent view can still reference old buffers
+          +	// until the frame has been submitted. Keep the largest allocation for reuse.
+          +	drawSurfBuffer_t *buffer = s_drawSurfBuffer;
+          +	if (!shutdown && buffer) {
+          +		buffer = buffer->previous;
+          +		s_drawSurfBuffer->previous = NULL;
+          +	} else {
+          +		s_drawSurfBuffer = NULL;
+          +	}
+          +	while (buffer) {
+          +		drawSurfBuffer_t *previous = buffer->previous;
+          +		free(buffer);
+          +		buffer = previous;
+          +	}
+          +}
+          +
+          +drawSurf_t *R_DrawSurfStorage(void) {
+          +	return s_drawSurfBuffer ? s_drawSurfBuffer->surfaces : backEndData->drawSurfs;
+          +}
+          +
+          +static int R_DrawSurfCapacity(void) {
+          +	return s_drawSurfBuffer ? s_drawSurfBuffer->capacity : INITIAL_DRAWSURFS;
+          +}
+          +
+          +static void R_GrowDrawSurfStorage(int count) {
+          +	drawSurfBuffer_t *buffer;
+          +	int capacity;
+          +	size_t bytes;
+          +
+          +	if (count > INT_MAX / 2 ||
+          +		(size_t)count > (((size_t)-1 - sizeof(*buffer)) / sizeof(drawSurf_t)) / 2) {
+          +		ri.Error(ERR_DROP, "Draw surface storage limit reached at %d surfaces", count);
+          +	}
+          +	capacity = count * 2;
+          +	bytes = sizeof(*buffer) + (size_t)capacity * sizeof(drawSurf_t);
+          +	buffer = malloc(bytes);
+          +	if (!buffer) {
+          +		ri.Error(ERR_DROP, "Could not allocate storage for %d draw surfaces", capacity);
+          +	}
+          +	Com_Memcpy(buffer->surfaces, tr.refdef.drawSurfs, (size_t)count * sizeof(drawSurf_t));
+          +	buffer->capacity = capacity;
+          +	buffer->previous = s_drawSurfBuffer;
+          +	s_drawSurfBuffer = buffer;
+          +	tr.refdef.drawSurfs = buffer->surfaces;
+          +}
+          +
+           /*
+           =================
+           R_AddDrawSurf
+          @@ -1667,9 +1733,10 @@ void R_AddDrawSurf( surfaceType_t *surface, shader_t *shader,
+           					int fogIndex, int dlightMap, int pshadowMap, int cubemap, int atiTess ) {
+           	int index;
+           
+          -	// instead of checking for overflow, we just mask the index
+          -	// so it wraps around
+          -	index = tr.refdef.numDrawSurfs & DRAWSURF_MASK;
+          +	index = tr.refdef.numDrawSurfs;
+          +	if (index == R_DrawSurfCapacity()) {
+          +		R_GrowDrawSurfStorage(index);
+          +	}
+           	// the sort data is packed into a single 32 bit value so it can be
+           	// compared quickly during the qsorting process
+           // GR - add tesselation flag to the sort
+          @@ -2590,7 +2657,6 @@ or a mirror / remote location
+           */
+           void R_RenderView( viewParms_t *parms ) {
+           	int firstDrawSurf;
+          -	int numDrawSurfs;
+           
+           	if ( parms->viewportWidth <= 0 || parms->viewportHeight <= 0 ) {
+           		return;
+          @@ -2613,15 +2679,7 @@ void R_RenderView( viewParms_t *parms ) {
+           
+           	R_GenerateDrawSurfs();
+           
+          -	// if we overflowed MAX_DRAWSURFS, the drawsurfs
+          -	// wrapped around in the buffer and we will be missing
+          -	// the first surfaces, not the last ones
+          -	numDrawSurfs = tr.refdef.numDrawSurfs;
+          -	if ( numDrawSurfs > MAX_DRAWSURFS ) {
+          -		numDrawSurfs = MAX_DRAWSURFS;
+          -	}
+          -
+          -	R_SortDrawSurfs( tr.refdef.drawSurfs + firstDrawSurf, numDrawSurfs - firstDrawSurf );
+          +	R_SortDrawSurfs( tr.refdef.drawSurfs + firstDrawSurf, tr.refdef.numDrawSurfs - firstDrawSurf );
+           
+           	// draw main system development information (surface outlines, etc)
+           	R_DebugGraphics();
+          @@ -2909,7 +2967,7 @@ void R_RenderDlightWorldOcclusion(const refdef_t *fd)
+           			shadowParms.electricFixtureKey = electricKey[i];
+           			shadowParms.zFar = range;
+           			VectorCopy(testCaptureOrigin, shadowParms.or.origin);
+          -			// Cold-cache captures may exceed the shared command/surface rings.
+          +			// Cold-cache captures can fill the render command buffer.
+           			// Consume earlier views before reusing their storage; submit each new
+           			// face completely before declaring the cache entry valid. No glFinish.
+           			R_IssuePendingRenderCommands();
+          @@ -2918,8 +2976,6 @@ void R_RenderDlightWorldOcclusion(const refdef_t *fd)
+           			{
+           				R_FireVolProductionSetCubeAxis(&shadowParms, side);
+           				R_RenderView(&shadowParms);
+          -				if (tr.refdef.numDrawSurfs > MAX_DRAWSURFS)
+          -					ri.Error(ERR_DROP, "Dlight architectural capture exceeds surface ring");
+           				R_AddCapShadowmapCmd(DLIGHT_WORLD_MAP_BASE + slot, side);
+           				R_IssuePendingRenderCommands();
+           				tr.refdef.numDrawSurfs = 0;
+          diff --git a/SP/code/rend2/tr_scene.c b/SP/code/rend2/tr_scene.c
+          --- a/SP/code/rend2/tr_scene.c
+          +++ b/SP/code/rend2/tr_scene.c
+          @@ -97,5 +97,6 @@ R_InitNextFrame
+           */
+           void R_InitNextFrame( void ) {
+           	backEndData->commands.used = 0;
+          +	R_ResetDrawSurfStorage(qfalse);
+           
+           	r_firstSceneDrawSurf = 0;
+          @@ -6561,7 +6562,7 @@ void RE_BeginScene(const refdef_t *fd)
+           	tr.refdef.floatTime = tr.refdef.time * 0.001;
+           
+           	tr.refdef.numDrawSurfs = r_firstSceneDrawSurf;
+          -	tr.refdef.drawSurfs = backEndData->drawSurfs;
+          +	tr.refdef.drawSurfs = R_DrawSurfStorage();
+           
+           	tr.refdef.num_entities = r_numentities - r_firstSceneEntity;
+           	tr.refdef.entities = &backEndData->entities[r_firstSceneEntity];
+          diff --git a/SP/code/rend2/tr_world.c b/SP/code/rend2/tr_world.c
+          --- a/SP/code/rend2/tr_world.c
+          +++ b/SP/code/rend2/tr_world.c
+          @@ -2164,7 +2164,7 @@ static void R_AddWorldSurface( msurface_t *surf, int dlightBits, int pshadowBits
+           
+           // GR - not tessellated
+           	R_AddDrawSurf( surf->data, surf->shader, surf->fogIndex, dlightBits, pshadowBits, surf->cubemapIndex, ATI_TESS_NONE );
+          -	tr.refdef.drawSurfs[(tr.refdef.numDrawSurfs - 1) & DRAWSURF_MASK].mapLightingKey = R_MapLightingLearnWorldSurfaceKey(surf); // DARKWOLF_MAP_LIGHTING_LEARN_V0_1_INTERACTIVE_ZONE_AUTHORING_PROFILE_PERSISTENCE
+          +	tr.refdef.drawSurfs[tr.refdef.numDrawSurfs - 1].mapLightingKey = R_MapLightingLearnWorldSurfaceKey(surf); // DARKWOLF_MAP_LIGHTING_LEARN_V0_1_INTERACTIVE_ZONE_AUTHORING_PROFILE_PERSISTENCE
+           	if (materialTarget)
+           		dlightMaterialDiagShadowAdded++;
+           }
+          PATCH
+          git -C source init -q
+          git -C source apply --check --whitespace=error-all "$PWD/PERF03.patch"
+          git -C source apply --whitespace=error-all "$PWD/PERF03.patch"
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import re
+          src=Path('source/SP/code/rend2')
+          for p in src.rglob('*'):
+              if p.is_file() and p.suffix in {'.c','.h','.inc'}:
+                  text=p.read_text(encoding='latin-1')
+                  assert not re.search(r'\b(?:MAX_DRAWSURFS|DRAWSURF_MASK)\b',text), p
+                  for i,line in enumerate(text.splitlines(),1):
+                      if 'backEndData->drawSurfs' in line or 'R_InitNextFrame(' in line or 'R_ResetDrawSurfStorage(' in line:
+                          print(f'{p.name}:{i}: {line}')
+          main=(src/'tr_main.c').read_text()
+          assert main.count('electricKey[i], brushKey)')==2
+          assert 'if (r_finish->integer != 0)\n\t\t\tglState.finishCalled = qfalse;' in (src/'tr_flares.c').read_text()
+          PY
+          cat > check-surface-storage.py <<'PY'
+          """Exercise the renderer's actual enqueue, growth and sort code under sanitizers."""
+          
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+          from tempfile import TemporaryDirectory
+          
+          rend2 = Path(sys.argv[1]) / 'SP/code/rend2'
+          main = (rend2 / 'tr_main.c').read_text(encoding='latin-1')
+          header = (rend2 / 'tr_local.h').read_text(encoding='latin-1')
+          initial = re.search(r'^#define\s+INITIAL_DRAWSURFS\s+(0x[0-9a-fA-F]+)$', header, re.M)[1]
+          sort = main[main.index('static void R_RadixSort('):main.index('typedef struct drawSurfBuffer_s')]
+          storage = main[main.index('typedef struct drawSurfBuffer_s'):
+                         main.index('/*\n=================\nR_DecomposeSort')]
+          
+          prefix = r'''
+          #include <assert.h>
+          #include <limits.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <stdio.h>
+          
+          #define qfalse 0
+          #define qtrue 1
+          #define ARRAY_LEN(a) ((int)(sizeof(a) / sizeof((a)[0])))
+          #define Com_Memcpy memcpy
+          #define ERR_DROP 1
+          #define QSORT_SHADERNUM_SHIFT 18
+          #define QSORT_ATI_TESS_SHIFT 17
+          #define QSORT_FOGNUM_SHIFT 2
+          #define QSORT_PSHADOW_SHIFT 1
+          
+          typedef int qboolean;
+          typedef int surfaceType_t;
+          typedef struct { int sortedIndex; } shader_t;
+          typedef struct {
+              unsigned sort;
+              int cubemapIndex;
+              unsigned mapLightingKey;
+              surfaceType_t *surface;
+          } drawSurf_t;
+          
+          static struct {
+              struct { int numDrawSurfs; drawSurf_t *drawSurfs; } refdef;
+              unsigned shiftedEntityNum;
+          } tr;
+          static struct { drawSurf_t drawSurfs[INITIAL_DRAWSURFS]; } base, *backEndData = &base;
+          
+          static void fail(int severity, const char *message, ...) {
+              (void)severity;
+              fputs(message, stderr);
+              abort();
+          }
+          
+          static struct { void (*Error)(int, const char *, ...); } ri = {fail};
+          '''
+          
+          harness = r'''
+          int main(void) {
+              shader_t shader = {0};
+              surfaceType_t surface = 42;
+              drawSurf_t *pending, *portalParent;
+              const int initial = INITIAL_DRAWSURFS;
+              const int total = initial * 2 + 123;
+              tr.refdef.drawSurfs = R_DrawSurfStorage();
+              pending = tr.refdef.drawSurfs;
+              portalParent = NULL;
+              for (int i = 0; i < total; ++i) {
+                  shader.sortedIndex = 2 - i % 3;
+                  R_AddDrawSurf(&surface, &shader, 0, 0, 0, i, 0);
+                  tr.refdef.drawSurfs[i].mapLightingKey = i + 1;
+                  if (i == initial)
+                      portalParent = tr.refdef.drawSurfs + initial;
+              }
+              assert(R_DrawSurfCapacity() == initial * 4 && tr.refdef.numDrawSurfs == total);
+              assert(pending == base.drawSurfs && pending[0].cubemapIndex == 0);
+              assert(pending[initial - 1].cubemapIndex == initial - 1);
+              assert(portalParent[0].cubemapIndex == initial);
+              assert(portalParent[initial - 1].cubemapIndex == initial * 2 - 1);
+              drawSurf_t *current = R_DrawSurfStorage();
+              R_RadixSort(current, total);
+              for (int i = 0; i < total; ++i) {
+                  int original = current[i].cubemapIndex;
+                  assert(original >= 0 && original < total);
+                  assert(current[i].surface == &surface);
+                  assert(current[i].mapLightingKey == (unsigned)original + 1);
+                  if (i) {
+                      assert(current[i - 1].sort <= current[i].sort);
+                      if (current[i - 1].sort == current[i].sort)
+                          assert(current[i - 1].cubemapIndex < original);
+                  }
+              }
+              assert(portalParent[0].cubemapIndex == initial);
+              R_ResetDrawSurfStorage(qfalse);
+              assert(R_DrawSurfStorage() == current);
+              tr.refdef.numDrawSurfs = 0;
+              R_AddDrawSurf(&surface, &shader, 0, 0, 0, 9, 0);
+              assert(tr.refdef.drawSurfs[0].cubemapIndex == 9);
+              R_ResetDrawSurfStorage(qtrue);
+              assert(R_DrawSurfStorage() == base.drawSurfs);
+          }
+          '''
+          
+          with TemporaryDirectory() as directory:
+              path = Path(directory)
+              test = path / 'draw_surface_storage.c'
+              test.write_text(f'#define INITIAL_DRAWSURFS {initial}\n' + prefix + sort + storage + harness)
+              binary = path / 'draw_surface_storage'
+              subprocess.run(['cc', '-std=c99', '-Wall', '-Wextra', '-Werror', '-g',
+                              '-fsanitize=address,undefined', '-fno-pie', '-no-pie',
+                              str(test), '-o', str(binary)], check=True)
+              subprocess.run([str(binary)], check=True)
+          print('Draw surfaces preserved across two growths, stable large sorts, frame reset and shutdown.')
+          PY
+      - name: Install the approved Win64 toolchain
+        timeout-minutes: 7
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
+            build-essential git jq unzip zip file glslang-tools \
+            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64
+
+      - name: Exercise actual storage and radix-sort under ASan and UBSan
+        run: python3 -B check-surface-storage.py source
+
+      - name: Verify existing sun, point-light and LocalVol shader invariants
+        run: |
+          python3 -B integration/forcesun-transition/check.py source
+          python3 -B integration/sun-volumetric-edge/check-shaders.py source
+          python3 -B integration/localvol-lamps/check-shaders.py source
+
+      - name: Compile Win64 with the accepted MinGW release configuration
+        run: |
+          mkdir -p logs
+          make -C source/SP -j4 release VERSION=1.51d-SP_DarkWolf-Lamp-Control-V12-Exact-Visible \
+            PLATFORM=mingw32 ARCH=x86_64 BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 \
+            BUILD_GAME_QVM=0 BUILD_BASEGAME=1 BUILD_RENDERER_REND2=1 USE_RENDERER_DLOPEN=1 \
+            CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix \
+            WINDRES=x86_64-w64-mingw32-windres > logs/win64.log 2>&1 \
+            || { tail -150 logs/win64.log; exit 1; }
+
+      - name: Verify only five storage source files changed and package only renderer
+        run: |
+          python3 -B - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import json, os, sys
+          sys.path.insert(0, 'integration/localvol-production')
+          from prepare import (digest, unpack, checksum_index, inspect_configs,
+              inspect_binaries, write_zip, RUNTIME_SUFFIXES, VOLUMETRIC_SHADERS)
+          src = Path('source')
+          index = (src / 'SOURCE_SHA256SUMS.txt').read_bytes()
+          indexed = {n: h for h, n in (line.split('  ', 1) for line in index.decode().splitlines())}
+          changed = {n for n, h in indexed.items() if digest((src / n).read_bytes()) != h}
+          assert changed == {f'SP/code/rend2/{n}' for n in ('tr_init.c','tr_local.h','tr_main.c','tr_scene.c','tr_world.c')}, changed
+          source_paths = {p.relative_to(src).as_posix() for p in (src / 'SP').rglob('*')
+                          if p.is_file() and 'build' not in p.relative_to(src / 'SP').parts}
+          assert source_paths == indexed.keys(), source_paths ^ indexed.keys()
+          base = unpack(Path('incoming/base.zip'))
+          assert base['SHA256SUMS.txt'] == checksum_index({n: d for n, d in base.items() if n != 'SHA256SUMS.txt'})
+          production = json.loads(base['PRODUCTION_MANIFEST.json'])
+          assert production['promotion_run'] == 46241827534
+          assert production['runtime_recompiled'] == False
+          assert digest(index) == production['source_index_sha256']
+          assert production['promotion_commit'] == 'f1509ccaeb208c0ecf25bb5b228c26b6d58a0a02'
+          runtime = {n: d for n, d in base.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}
+          assert len(runtime) == 30
+          inspect_configs(runtime)
+          name = 'renderer_sp_rend2_x64.dll'
+          renderer = (src / 'SP/build/release-mingw32-x86_64' / name).read_bytes()
+          assert renderer != runtime[name]
+          for shader in VOLUMETRIC_SHADERS:
+              data = (src / f'SP/code/rend2/glsl/{shader}.glsl').read_bytes()
+              assert b''.join(line.rstrip() + b'\n' for line in data.splitlines()) in renderer, shader
+          expected = production['binary_and_import_audit']
+          expected[name]['sha256'] = digest(renderer)
+          runtime[name] = renderer
+          with TemporaryDirectory() as tmp:
+              inspect_binaries(Path(tmp), runtime, {'architecture_and_imports': expected})
+          assert {n for n, data in runtime.items() if data != base[n]} == {name}
+          files = dict(base)
+          files.update(runtime)
+          files['docs/BASE_PERF04A_PRODUCTION_MANIFEST.json'] = files.pop('PRODUCTION_MANIFEST.json')
+          files['docs/BASE_PERF04A_PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md'] = files.pop('PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md')
+          files['PERF03.patch'] = Path('PERF03.patch').read_bytes()
+          files['PERF03_TEST_MANIFEST.json'] = (json.dumps({
+              'status': 'TEST_ONLY_NOT_PRODUCTION',
+              'base_run': 46241827534,
+              'base_commit': 'f1509ccaeb208c0ecf25bb5b228c26b6d58a0a02',
+              'test_run': os.environ['GITHUB_RUN_ID'],
+              'test_commit': os.environ['GITHUB_SHA'],
+              'changed_source_files': sorted(changed),
+              'changed_runtime_files': [name],
+              'renderer_sha256': digest(renderer),
+              'patch_sha256': digest(files['PERF03.patch']),
+              'unchanged_runtime_sha256': {n: digest(d) for n, d in runtime.items() if n != name},
+          }, indent=2) + '\n').encode()
+          files['PERF03_README_RU.md'] = (
+              '# DarkWolf PERF-03 — тест, не Production\n\n'
+              'Основа: PERF-04A Clean Production, Run 46241827534. PERF-01 и PERF-04A сохранены. '
+              'Буфер DrawSurfs увеличивается при необходимости без перезаписи ранних поверхностей. '
+              'Старые выделения сохраняются до завершения кадра; сортировка поддерживает большой объём. '
+              'Шейдеры, настройки и алгоритмы света не изменены. Только DLL Rend2 заменена.\n\n'
+              'Сохраните DLL Production. Проверьте Escape1, Factory, Crypt1, Rocket, зеркала и порталы '
+              'при наличии, двери, разрушение объектов, свет и тени. Сравните FPS и плавность. '
+              'Проверьте смену карты и vid_restart. При регрессии верните Production DLL.\n'
+          ).encode()
+          files['SHA256SUMS.txt'] = checksum_index({n: data for n, data in files.items() if n != 'SHA256SUMS.txt'})
+          out = Path('dist/DarkWolf_Rend2_PERF03_Safe_DrawSurfs_Test_Win64.zip')
+          out.parent.mkdir()
+          write_zip(out, files, root=out.stem)
+          out.with_suffix('.zip.sha256').write_text(f'{digest(out.read_bytes())}  {out.name}\n')
+          print('PASS: five storage source files, one changed runtime DLL, 29 unchanged runtime files and unchanged embedded volumetric shaders')
+          PY
+          (cd dist && sha256sum -c *.zip.sha256)
+
+      - name: Upload verified test ZIP and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_PERF03_Safe_DrawSurfs_Test_Win64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload compiler log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_PERF03_Safe_DrawSurfs_Build_Log
+          path: logs/win64.log
+          if-no-files-found: ignore
+
+  release:
+    needs: build
+    if: github.repository == 'jaha2002-stack/iortcw-rend2-build' && github.ref == 'refs/heads/fix/dw-perf03-safe-drawsurfs-20261129'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-perf03-safe-drawsurfs-test-20261129
+    steps:
+      - name: Verify assets and publish a separate test release
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name DarkWolf_Rend2_PERF03_Safe_DrawSurfs_Test_Win64 --dir dist
+          cd dist
+          sha256sum -c *.zip.sha256
+          api="repos/$GITHUB_REPOSITORY/releases"
+          release_id="$(gh api "$api?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) | .id')"
+          if [[ -z "$release_id" ]]; then
+            release_id="$(gh api --method POST "$api" \
+              -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" -F draft=true -F prerelease=true \
+              -f name='DarkWolf Rend2 — PERF-03 Safe DrawSurfs Test (Win64)' \
+              -f body='PERF-03 test based on accepted PERF-04A Clean Production. Safe growing DrawSurfs and stable sort; shader and runtime checks, ASan and UBSan harness. PERF-01 and PERF-04A preserved. Owner gameplay acceptance pending.' \
+              --jq .id)"
+          fi
+          release="$api/$release_id"
+          gh api "$release" | jq -e --arg tag "$TAG" --arg commit "$GITHUB_SHA" '
+            .tag_name == $tag and .target_commitish == $commit and .draft'
+          for file in *; do
+            expected="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            actual="$(gh api "$release" | jq -r --arg name "$file" '.assets[] | select(.name == $name) | .digest')"
+            if [[ -z "$actual" ]]; then
+              for attempt in 1 2 3; do
+                if gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY"; then
+                  break
+                fi
+                sleep 3
+              done
+            fi
+            gh api "$release" | jq -e --arg name "$file" --arg checksum "$expected" '
+              any(.assets[]; .name == $name and .state == "uploaded" and .digest == $checksum)'
+          done
+          gh api --method PATCH "$release" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
