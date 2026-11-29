@@ -1,0 +1,1461 @@
+name: DarkWolf Performance Audit V2 Win64
+
+on:
+  push:
+    branches:
+      - audit/dw-performance-v2-20261129
+    paths:
+      - '.github/workflows/DW_PERFORMANCE_AUDIT_V2_WIN64.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: darkwolf-performance-audit-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Verify exact Production runtime and renderer source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/46243021766" | jq -e '
+            .status == "completed" and .conclusion == "success" and
+            .head_sha == "e18d9ea309d87b00b5d07c4035861a6b57d4e1da"'
+          mkdir incoming
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/darkwolf-perf03-clean-production-20261129"
+          curl -fLsS --retry 3 --max-time 75 "$base/DarkWolf_Rend2_PERF03_Clean_Production_Win64.zip" -o incoming/base.zip
+          curl -fLsS --retry 3 --max-time 75 "$base/DarkWolf_Rend2_PERF03_Exact_Renderer_Source.tar.gz" -o incoming/source.tar.gz
+          cat <<'SUMS' | sha256sum -c
+          d1f4ef1d227c650154db6838ccb0c2704643f59165d71fe983aa99a0ea9ffe55  incoming/base.zip
+          a86b40ce653bef3a985b77a1710ee79b59d3bcda13bc407b78b537f3c1c56463  incoming/source.tar.gz
+          SUMS
+          mkdir source
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+          mkdir -p integration/performance-audit
+          cat > integration/performance-audit/instrumentation.patch <<'DW_FILE_instrumentation_patch'
+          diff --git a/SP/code/qcommon/common.c b/SP/code/qcommon/common.c
+          index a1e7dc0..77721ee 100644
+          --- a/SP/code/qcommon/common.c
+          +++ b/SP/code/qcommon/common.c
+          @@ -131,6 +131,8 @@ int time_backend;           // renderer backend time
+           int com_frameTime;
+           int com_frameNumber;
+           
+          +#include "dw_perf_main.inc"
+          +
+           qboolean	com_errorEntered = qfalse;
+           qboolean	com_fullyInitialized = qfalse;
+           qboolean	com_gameRestarting = qfalse;
+          @@ -315,6 +317,7 @@ void QDECL Com_Error( int code, const char *fmt, ... ) {
+           	va_start( argptr,fmt );
+           	Q_vsnprintf (com_errorMessage, sizeof(com_errorMessage),fmt,argptr);
+           	va_end( argptr );
+          +	DwMainError(code, com_errorMessage);
+           
+           	if ( code != ERR_DISCONNECT && code != ERR_NEED_CD && code != ERR_ENDGAME ) {
+           		Cvar_Set( "com_errorMessage", com_errorMessage );
+          @@ -2322,6 +2325,7 @@ void Com_Init( char *commandLine ) {
+           	com_homepath = Cvar_Get("com_homepath", "", CVAR_INIT|CVAR_PROTECTED);
+           
+           	FS_InitFilesystem();
+          +	DwMainInit();
+           
+           	Com_InitJournaling();
+           
+          @@ -2721,8 +2725,11 @@ void Com_Frame( void ) {
+           	timeAfter = 0;
+           
+           
+          +	DwMainBegin();
+          +
+           	// write config file if anything changed
+           	Com_WriteConfiguration();
+          +	DwMainMark(DW_MAIN_WAIT);
+           
+           	//
+           	// main event loop
+          @@ -2780,6 +2787,7 @@ void Com_Frame( void ) {
+           		else
+           			NET_Sleep(timeVal - 1);
+           	} while(Com_TimeVal(minMsec));
+          +	DwMainMark(DW_MAIN_INPUT);
+           
+           	IN_Frame();
+           	
+          @@ -2806,7 +2814,9 @@ void Com_Frame( void ) {
+           		timeBeforeServer = Sys_Milliseconds();
+           	}
+           
+          +	DwMainMark(DW_MAIN_SERVER);
+           	SV_Frame( msec );
+          +	DwMainMark(DW_MAIN_EVENTS);
+           
+           	// if "dedicated" has been modified, start up
+           	// or shut down the client system.
+          @@ -2844,7 +2854,9 @@ void Com_Frame( void ) {
+           		timeBeforeClient = Sys_Milliseconds ();
+           	}
+           
+          +	DwMainMark(DW_MAIN_CLIENT);
+           	CL_Frame( msec );
+          +	DwMainMark(DW_MAIN_TAIL);
+           
+           	if ( com_speeds->integer ) {
+           		timeAfter = Sys_Milliseconds ();
+          @@ -2894,6 +2906,7 @@ void Com_Frame( void ) {
+           
+           	Com_ReadFromPipe( );
+           
+          +	DwMainEnd(minMsec);
+           	com_frameNumber++;
+           }
+           
+          @@ -2903,6 +2916,7 @@ Com_Shutdown
+           =================
+           */
+           void Com_Shutdown( void ) {
+          +	DwMainShutdown();
+           
+           	// write config file if anything changed
+           	Com_WriteConfiguration();
+          diff --git a/SP/code/qcommon/dw_perf_io.inc b/SP/code/qcommon/dw_perf_io.inc
+          new file mode 100644
+          index 0000000..eba1a78
+          --- /dev/null
+          +++ b/SP/code/qcommon/dw_perf_io.inc
+          @@ -0,0 +1,82 @@
+          +/* Shared implementation for the standalone diagnostic EXE and Rend2 DLL. */
+          +#ifdef USE_LOCAL_HEADERS
+          +#include "SDL.h"
+          +#else
+          +#include <SDL.h>
+          +#endif
+          +
+          +typedef struct {
+          +    SDL_RWops *stream;
+          +    unsigned int bytes;
+          +    unsigned int used;
+          +    char pending[8192];
+          +} dwPerfFile_t;
+          +
+          +static void DwPerfFlush(dwPerfFile_t *file)
+          +{
+          +    if (!file->stream || !file->used)
+          +        return;
+          +    if (SDL_RWwrite(file->stream, file->pending, 1, file->used) != file->used) {
+          +        SDL_RWclose(file->stream);
+          +        file->stream = NULL;
+          +    }
+          +#ifdef HAVE_STDIO_H
+          +    else if (file->stream->type == SDL_RWOPS_STDFILE) {
+          +        fflush(file->stream->hidden.stdio.fp);
+          +    }
+          +#endif
+          +    file->used = 0;
+          +}
+          +
+          +static void DwPerfClose(dwPerfFile_t *file)
+          +{
+          +    DwPerfFlush(file);
+          +    if (file->stream) {
+          +        SDL_RWclose(file->stream);
+          +        file->stream = NULL;
+          +    }
+          +}
+          +
+          +static void DwPerfOpen(dwPerfFile_t *file, const char *directory, const char *name)
+          +{
+          +    char path[2048];
+          +    int length;
+          +    if (!directory || !*directory)
+          +        return;
+          +    length = snprintf(path, sizeof(path), "%s/%s", directory, name);
+          +    if (length <= 0 || length >= sizeof(path))
+          +        return;
+          +    file->stream = SDL_RWFromFile(path, "ab");
+          +}
+          +
+          +static void DwPerfWrite(dwPerfFile_t *file, const char *format, ...) __attribute__((format(printf, 2, 3)));
+          +
+          +static void DwPerfWrite(dwPerfFile_t *file, const char *format, ...)
+          +{
+          +    char text[3072];
+          +    va_list args;
+          +    int length;
+          +    if (!file->stream)
+          +        return;
+          +    va_start(args, format);
+          +    length = vsnprintf(text, sizeof(text), format, args);
+          +    va_end(args);
+          +    if (length <= 0 || length >= sizeof(text))
+          +        return;
+          +    if (file->bytes >= 64U * 1024U * 1024U) {
+          +        DwPerfClose(file);
+          +        return;
+          +    }
+          +    if (file->used + length > sizeof(file->pending))
+          +        DwPerfFlush(file);
+          +    if (!file->stream)
+          +        return;
+          +    memcpy(file->pending + file->used, text, length);
+          +    file->used += length;
+          +    file->bytes += length;
+          +}
+          +
+          +static double DwPerfMilliseconds(uint64_t a, uint64_t b)
+          +{
+          +    return (double)(b - a) * 1000.0 / (double)SDL_GetPerformanceFrequency();
+          +}
+          diff --git a/SP/code/qcommon/dw_perf_main.inc b/SP/code/qcommon/dw_perf_main.inc
+          new file mode 100644
+          index 0000000..440788e
+          --- /dev/null
+          +++ b/SP/code/qcommon/dw_perf_main.inc
+          @@ -0,0 +1,161 @@
+          +#ifndef DEDICATED
+          +#include "dw_perf_io.inc"
+          +
+          +typedef enum {
+          +    DW_MAIN_IDLE, DW_MAIN_CONFIG, DW_MAIN_WAIT, DW_MAIN_INPUT, DW_MAIN_SERVER,
+          +    DW_MAIN_EVENTS, DW_MAIN_CLIENT, DW_MAIN_TAIL, DW_MAIN_COUNT
+          +} dwMainStage_t;
+          +static dwPerfFile_t dwMainLog;
+          +static uint64_t dwMainStart, dwMainStep;
+          +static int dwMainStamp, dwMainFlush;
+          +static double dwMainTimes[DW_MAIN_COUNT];
+          +static volatile int dwMainStage;
+          +
+          +#ifdef _WIN32
+          +/* First-chance fault breadcrumb. Continue normal OS/engine exception processing. */
+          +static HANDLE dwFaultFile = INVALID_HANDLE_VALUE;
+          +static PVOID dwFaultHandler;
+          +static volatile LONG dwFaultCount;
+          +
+          +static LONG CALLBACK DwPerfFault(EXCEPTION_POINTERS *exception)
+          +{
+          +    struct {
+          +        DWORD code, phase, tick, pid, tid;
+          +        uintptr_t address, imageBase, detail, accessAddress;
+          +    } record;
+          +    MEMORY_BASIC_INFORMATION image;
+          +    EXCEPTION_RECORD *source = exception->ExceptionRecord;
+          +    DWORD bytes;
+          +    byte raw[5 * sizeof(DWORD) + 4 * sizeof(uintptr_t)];
+          +    switch (source->ExceptionCode) {
+          +    case EXCEPTION_ACCESS_VIOLATION:
+          +    case EXCEPTION_STACK_OVERFLOW:
+          +    case EXCEPTION_ILLEGAL_INSTRUCTION:
+          +    case EXCEPTION_IN_PAGE_ERROR:
+          +    case EXCEPTION_INT_DIVIDE_BY_ZERO:
+          +    case 0xc0000374u: /* heap corruption */
+          +    case 0xc0000409u: /* fast-fail class, if vectored dispatch occurs */
+          +        break;
+          +    default:
+          +        return EXCEPTION_CONTINUE_SEARCH;
+          +    }
+          +    if (InterlockedIncrement(&dwFaultCount) > 32)
+          +        return EXCEPTION_CONTINUE_SEARCH;
+          +    record.code = source->ExceptionCode;
+          +    record.phase = dwMainStage;
+          +    record.tick = GetTickCount();
+          +    record.pid = GetCurrentProcessId();
+          +    record.tid = GetCurrentThreadId();
+          +    record.address = (uintptr_t)source->ExceptionAddress;
+          +    record.imageBase = VirtualQuery(source->ExceptionAddress, &image, sizeof(image)) ?
+          +        (uintptr_t)image.AllocationBase : 0;
+          +    record.detail = source->NumberParameters > 0 ? source->ExceptionInformation[0] : 0;
+          +    record.accessAddress = source->NumberParameters > 1 ? source->ExceptionInformation[1] : 0;
+          +    /* Write fields separately to avoid recording uninitialized struct padding. */
+          +    memcpy(raw, &record, 5 * sizeof(DWORD));
+          +    memcpy(raw + 5 * sizeof(DWORD), &record.address, 4 * sizeof(uintptr_t));
+          +    WriteFile(dwFaultFile, raw, sizeof(raw), &bytes, NULL);
+          +    return EXCEPTION_CONTINUE_SEARCH;
+          +}
+          +
+          +static void DwPerfOpenFaultFile(void)
+          +{
+          +    WCHAR path[2048];
+          +    DWORD length = GetEnvironmentVariableW(L"DARKWOLF_PERF_DIR", path, ARRAY_LEN(path));
+          +    static const WCHAR filename[] = L"\\faults.bin";
+          +    if (length == 0 || length >= ARRAY_LEN(path) - ARRAY_LEN(filename))
+          +        return;
+          +    memcpy(path + length, filename, sizeof(filename));
+          +    dwFaultFile = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS,
+          +        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+          +    if (dwFaultFile != INVALID_HANDLE_VALUE)
+          +        dwFaultHandler = AddVectoredExceptionHandler(1, DwPerfFault);
+          +}
+          +#endif
+          +
+          +static void DwMainInit(void)
+          +{
+          +    const char *directory = SDL_getenv("DARKWOLF_PERF_DIR");
+          +    DwPerfOpen(&dwMainLog, directory, "engine.tsv");
+          +    if (!dwMainLog.stream)
+          +        return;
+          +    DwPerfWrite(&dwMainLog,
+          +        "kind\tframe\tclock_ms\ttotal_ms\tconfig_ms\tlimiter_ms\tinput_commands_ms\tserver_ms\t"
+          +        "events_ms\tclient_ms\ttail_ms\trequested_frame_ms\thunk_left_bytes\n");
+          +#ifdef _WIN32
+          +    DwPerfWrite(&dwMainLog, "clock_sync\t%lu\t%d\n", (unsigned long)GetTickCount(), Sys_Milliseconds());
+          +    DwPerfOpenFaultFile();
+          +#endif
+          +    DwPerfFlush(&dwMainLog);
+          +}
+          +
+          +static void DwMainBegin(void)
+          +{
+          +    if (!dwMainLog.stream)
+          +        return;
+          +    memset(dwMainTimes, 0, sizeof(dwMainTimes));
+          +    dwMainStart = dwMainStep = SDL_GetPerformanceCounter();
+          +    dwMainStamp = Sys_Milliseconds();
+          +    dwMainStage = DW_MAIN_CONFIG;
+          +}
+          +
+          +static void DwMainMark(dwMainStage_t next)
+          +{
+          +    uint64_t now;
+          +    if (!dwMainLog.stream)
+          +        return;
+          +    now = SDL_GetPerformanceCounter();
+          +    dwMainTimes[dwMainStage] += DwPerfMilliseconds(dwMainStep, now);
+          +    dwMainStep = now;
+          +    dwMainStage = next;
+          +}
+          +
+          +static void DwMainEnd(int target)
+          +{
+          +    int now;
+          +    if (!dwMainLog.stream)
+          +        return;
+          +    DwMainMark(DW_MAIN_IDLE);
+          +    now = Sys_Milliseconds();
+          +    DwPerfWrite(&dwMainLog, "frame\t%d\t%d\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%d\t%d\n",
+          +        com_frameNumber, dwMainStamp, DwPerfMilliseconds(dwMainStart, dwMainStep),
+          +        dwMainTimes[DW_MAIN_CONFIG], dwMainTimes[DW_MAIN_WAIT], dwMainTimes[DW_MAIN_INPUT],
+          +        dwMainTimes[DW_MAIN_SERVER], dwMainTimes[DW_MAIN_EVENTS], dwMainTimes[DW_MAIN_CLIENT],
+          +        dwMainTimes[DW_MAIN_TAIL], target, Hunk_MemoryRemaining());
+          +    if (now - dwMainFlush >= 500 || now - dwMainStamp > 75) {
+          +        DwPerfFlush(&dwMainLog);
+          +        dwMainFlush = now;
+          +    }
+          +}
+          +
+          +static void DwMainError(int code, const char *message)
+          +{
+          +    char safe[512];
+          +    int i;
+          +    if (!dwMainLog.stream)
+          +        return;
+          +    Q_strncpyz(safe, message, sizeof(safe));
+          +    for (i = 0; safe[i]; i++)
+          +        if (safe[i] == '\r' || safe[i] == '\n' || safe[i] == '\t') safe[i] = ' ';
+          +    DwPerfWrite(&dwMainLog, "error\t%d\t%d\t%d\t%d\t%s\n",
+          +        com_frameNumber, Sys_Milliseconds(), code, dwMainStage, safe);
+          +    DwPerfFlush(&dwMainLog);
+          +}
+          +
+          +static void DwMainShutdown(void)
+          +{
+          +    DwPerfWrite(&dwMainLog, "shutdown\t%d\t%d\n", com_frameNumber, Sys_Milliseconds());
+          +    DwPerfClose(&dwMainLog);
+          +#ifdef _WIN32
+          +    if (dwFaultHandler) RemoveVectoredExceptionHandler(dwFaultHandler);
+          +    if (dwFaultFile != INVALID_HANDLE_VALUE) CloseHandle(dwFaultFile);
+          +#endif
+          +}
+          +#else
+          +#define DwMainInit() ((void)0)
+          +#define DwMainBegin() ((void)0)
+          +#define DwMainMark(stage) ((void)0)
+          +#define DwMainEnd(target) ((void)0)
+          +#define DwMainError(code, message) ((void)0)
+          +#define DwMainShutdown() ((void)0)
+          +#endif
+          diff --git a/SP/code/rend2/tr_backend.c b/SP/code/rend2/tr_backend.c
+          index 9b8066d..b58c891 100644
+          --- a/SP/code/rend2/tr_backend.c
+          +++ b/SP/code/rend2/tr_backend.c
+          @@ -32,6 +32,8 @@ If you have questions concerning this license or the applicable additional terms
+           backEndData_t	*backEndData;
+           backEndState_t	backEnd;
+           
+          +#include "tr_dw_perf.inc"
+          +
+           
+           static float	s_flipMatrix[16] = {
+           	// convert from our coordinate system (looking down X)
+          @@ -2800,12 +2802,19 @@ const void	*RB_SwapBuffers( const void *data ) {
+           	}
+           
+           	if ( !glState.finishCalled ) {
+          +		dwPerfScope_t scope = DwPerfBegin(DW_PERF_FINISH, qfalse);
+           		qglFinish();
+          +		DwPerfEnd(scope);
+           	}
+           
+           	GLimp_LogComment( "***************** RB_SwapBuffers *****************\n\n\n" );
+           
+          -	GLimp_EndFrame();
+          +	{
+          +		dwPerfScope_t scope = DwPerfBegin(DW_PERF_PRESENT, qfalse);
+          +		GLimp_EndFrame();
+          +		DwPerfEnd(scope);
+          +	}
+          +	DwPerfRenderEnd();
+           
+           	backEnd.projection2D = qfalse;
+           
+          @@ -5754,6 +5763,7 @@ static void RB_LocalVolumetricRenderEx(FBO_t *srcFbo, ivec4_t srcBox, int mode,
+           		GLSL_SetUniformVec4(shader, UNIFORM_BASECOLOR, energyParams);
+           	}
+           
+          +	DwPerfCount((mode >= 5 && mode <= 9) ? DW_PERF_FIRE_PASS : DW_PERF_LOCAL_PASS);
+           	FBO_Blit(srcFbo, srcBox, NULL, raymarchFbo, NULL, &tr.volumetricLocalShader, params, 0);
+           	{
+           		int reconstructionMode = 0;
+          @@ -10334,6 +10344,7 @@ const void *RB_PostProcess(const void *data)
+           	const postProcessCommand_t *cmd = data;
+           	FBO_t *srcFbo, *dstFbo;
+           	ivec4_t srcBox, dstBox;
+          +	dwPerfScope_t perf;
+           	qboolean autoExposure = qfalse; // DARKWOLF_USLRD_ROOT_CAUSE_V0_1: initialized for diagnostic sampler only.
+           
+           	// finish any 2D drawing if needed
+          @@ -10357,10 +10368,12 @@ const void *RB_PostProcess(const void *data)
+           
+           	if (tr.msaaResolveFbo)
+           	{
+          +		perf = DwPerfBegin(DW_PERF_RESOLVE, qtrue);
+           		// Resolve the MSAA before anything else
+           		// Can't resolve just part of the MSAA FBO, so multiple views will suffer a performance hit here
+           		FBO_FastBlit(tr.renderFbo, NULL, tr.msaaResolveFbo, NULL, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+           		srcFbo = tr.msaaResolveFbo;
+          +		DwPerfEnd(perf);
+           	}
+           
+           	dstBox[0] = backEnd.viewParms.viewportX;
+          @@ -10369,6 +10382,7 @@ const void *RB_PostProcess(const void *data)
+           	dstBox[3] = backEnd.viewParms.viewportHeight;
+           
+           	RB_USLRDRootCauseBeginFrameSample(srcFbo, dstBox);
+          +	perf = DwPerfBegin(DW_PERF_GI, qtrue);
+           
+           	if (r_ssao->integer)
+           	{
+          @@ -10525,6 +10539,7 @@ const void *RB_PostProcess(const void *data)
+           		}
+           	}
+           
+          +	DwPerfEnd(perf);
+           	RB_USLRDRootCauseSampleStage(srcFbo, dstBox, s_uslrdRcHdrAfterSsgi);
+           
+           	srcBox[0] = backEnd.viewParms.viewportX;
+          @@ -10533,26 +10548,36 @@ const void *RB_PostProcess(const void *data)
+           	srcBox[3] = backEnd.viewParms.viewportHeight;
+           
+           	// REND2_BLOOM_V1_HDR_EXTRACT_LDR_COMPOSITE: prepare from untouched HDR before native ToneMap/Auto Exposure.
+          +	perf = DwPerfBegin(DW_PERF_BLOOM_PRE, qtrue);
+           	RB_BloomV1Prepare(srcFbo, srcBox);
+          +	DwPerfEnd(perf);
+           
+           	if (srcFbo)
+           	{
+           		// DARKWOLF_SUN_VOLUMETRIC_V0_3: production HDR volumetric pass.
+           		tr.volumetricSunPerfRaymarchThisFrame = 0; // DARKWOLF_SUN_VOLUMETRIC_PERF_ISOLATION_V0_3
+          -		if (r_volumetricSun->integer)
+          +		if (r_volumetricSun->integer) {
+          +			perf = DwPerfBegin(DW_PERF_SUN, qtrue);
+           			RB_VolumetricSun(srcFbo, srcBox);
+          +			DwPerfEnd(perf);
+          +		}
+           		RB_VolumetricSunPerfTrace();
+           		RB_USLRDRootCauseSampleStage(srcFbo, srcBox, s_uslrdRcHdrAfterSun);
+           
+           		// DARKWOLF_LOCAL_VOLUMETRIC_V0_1: independent local lamp / spotlight pass.
+           		RB_USLRDRootCauseBeginPixelSample(srcFbo, srcBox);
+          -		if (r_volumetricLocal->integer)
+          +		if (r_volumetricLocal->integer) {
+          +			perf = DwPerfBegin(DW_PERF_LOCAL, qtrue);
+           			RB_VolumetricLocal(srcFbo, srcBox);
+          +			DwPerfEnd(perf);
+          +		}
+           		RB_USLRDRootCauseAfterLocal(srcFbo, srcBox);
+           
+           		// DARKWOLF_FIRE_VOLUMETRIC_V0_1: independent environmental-fire pass.
+           		// Master defaults OFF, so ordinary launch remains byte-behavior compatible until explicitly tested.
+          +		perf = DwPerfBegin(DW_PERF_FIRE, qtrue);
+           		RB_VolumetricFire(srcFbo, srcBox);
+          +		DwPerfEnd(perf);
+           		RB_USLRDRootCauseSampleStage(srcFbo, srcBox, s_uslrdRcHdrAfterFire);
+           
+           		if (r_hdr->integer && (r_toneMap->integer || r_forceToneMap->integer))
+          @@ -10561,8 +10586,10 @@ const void *RB_PostProcess(const void *data)
+           
+           			// Use an intermediate FBO because it can't blit to the same FBO directly
+           			// and can't read from an MSAA dstFbo later.
+          +			perf = DwPerfBegin(DW_PERF_TONEMAP, qtrue);
+           			RB_ToneMap(srcFbo, srcBox, tr.screenScratchFbo, srcBox, autoExposure);
+           			FBO_FastBlit(tr.screenScratchFbo, srcBox, srcFbo, srcBox, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+          +			DwPerfEnd(perf);
+           		}
+           		else if (r_cameraExposure->value != 0.0f)
+           		{
+          @@ -10579,18 +10606,25 @@ const void *RB_PostProcess(const void *data)
+           	RB_USLRDRootCauseSampleStage(srcFbo, srcBox, s_uslrdRcAfterTone);
+           
+           	// REND2_BLOOM_V1_HDR_EXTRACT_LDR_COMPOSITE: composite after native ToneMap so Bloom cannot feed back into Auto Exposure.
+          +	perf = DwPerfBegin(DW_PERF_BLOOM_FINAL, qtrue);
+           	RB_BloomV1Composite(srcFbo, srcBox);
+          +	DwPerfEnd(perf);
+           
+          -	if (r_drawSunRays->integer)
+          +	if (r_drawSunRays->integer) {
+          +		perf = DwPerfBegin(DW_PERF_SUN_RAYS, qtrue);
+           		RB_SunRays(srcFbo, srcBox, srcFbo, srcBox);
+          +		DwPerfEnd(perf);
+          +	}
+           	RB_USLRDRootCauseSampleStage(srcFbo, srcBox, s_uslrdRcAfterSunRays);
+           
+          +	perf = DwPerfBegin(DW_PERF_FINAL_FX, qtrue);
+           	if (1)
+           		RB_BokehBlur(srcFbo, srcBox, srcFbo, srcBox, backEnd.refdef.blurFactor);
+           	else
+           		RB_GaussianBlur(srcFbo, srcFbo, backEnd.refdef.blurFactor);
+           	RB_USLRDRootCauseSampleStage(srcFbo, srcBox, s_uslrdRcAfterBokeh);
+           	RB_DWFinalPolish(srcFbo, srcBox); // DARKWOLF_CAS_A2C_LUT_V01
+          +	DwPerfEnd(perf);
+           
+           	RB_USLRDRootCauseEndPixelSample(srcFbo, srcBox, autoExposure);
+           
+          @@ -10989,8 +11023,27 @@ void RB_ExecuteRenderCommands( const void *data ) {
+           			data = RB_StretchPicGradient( data );
+           			break;
+           		case RC_DRAW_SURFS:
+          -			data = RB_DrawSurfs( data );
+          -			break;
+          +        {
+          +            const drawSurfsCommand_t *draw = data;
+          +            int flags = draw->viewParms.flags;
+          +            int sceneFlags = draw->refdef.rdflags;
+          +            dwPerfStage_t kind = DW_PERF_DRAW_WORLD;
+          +            dwPerfScope_t scope;
+          +            if (flags & VPF_DLIGHT_WORLD_OCCLUSION) kind = DW_PERF_DRAW_OCCLUSION;
+          +            else if (flags & VPF_FIREVOL_SYNTHETIC_SHADOW) kind = DW_PERF_DRAW_FIRE;
+          +            else if (flags & VPF_SHADOWMAP) kind = DW_PERF_DRAW_POINT;
+          +            else if ((flags & (VPF_DEPTHSHADOW | VPF_ORTHOGRAPHIC)) ==
+          +                (VPF_DEPTHSHADOW | VPF_ORTHOGRAPHIC)) kind = DW_PERF_DRAW_CSM;
+          +            else if (sceneFlags & RDF_SKYBOXPORTAL) kind = DW_PERF_DRAW_SKY;
+          +            else if (sceneFlags & RDF_NOWORLDMODEL || draw->viewParms.targetFbo || draw->viewParms.isPortal)
+          +                kind = DW_PERF_DRAW_OTHER;
+          +            else if (dwRenderActive)
+          +                dwSceneSurfaces += draw->numDrawSurfs;
+          +            scope = DwPerfBegin(kind, qtrue);
+          +            data = RB_DrawSurfs( data );
+          +            DwPerfEnd(scope);
+          +            break;
+          +        }
+           		case RC_DRAW_BUFFER:
+           			data = RB_DrawBuffer( data );
+           			break;
+          @@ -11010,8 +11063,12 @@ void RB_ExecuteRenderCommands( const void *data ) {
+           			data = RB_ClearDepth(data);
+           			break;
+           		case RC_CAPSHADOWMAP:
+          -			data = RB_CapShadowMap(data);
+          -			break;
+          +        {
+          +            dwPerfScope_t scope = DwPerfBegin(DW_PERF_COPY_SHADOW, qtrue);
+          +            data = RB_CapShadowMap(data);
+          +            DwPerfEnd(scope);
+          +            break;
+          +        }
+           		case RC_POSTPROCESS:
+           			data = RB_PostProcess(data);
+           			break;
+          diff --git a/SP/code/rend2/tr_cmds.c b/SP/code/rend2/tr_cmds.c
+          index 33e131f..904fb40 100644
+          --- a/SP/code/rend2/tr_cmds.c
+          +++ b/SP/code/rend2/tr_cmds.c
+          @@ -145,6 +145,7 @@ void *R_GetCommandBufferReserved( int bytes, int reservedBytes ) {
+           			ri.Error( ERR_FATAL, "R_GetCommandBuffer: bad size %i", bytes );
+           		}
+           		// if we run out of room, just start dropping commands
+          +		DwPerfCount(DW_PERF_DROP);
+           		return NULL;
+           	}
+           
+          @@ -394,6 +395,7 @@ void RE_BeginFrame( stereoFrame_t stereoFrame ) {
+           	}
+           	glState.finishCalled = qfalse;
+           
+          +	DwPerfRenderBegin();
+           	tr.frameCount++;
+           	tr.frameSceneNum = 0;
+           
+          diff --git a/SP/code/rend2/tr_dw_perf.inc b/SP/code/rend2/tr_dw_perf.inc
+          new file mode 100644
+          index 0000000..25b60c9
+          --- /dev/null
+          +++ b/SP/code/rend2/tr_dw_perf.inc
+          @@ -0,0 +1,279 @@
+          +/* Diagnostic scopes only. GPU queries are timestamp pairs and are never waited on. */
+          +#include "../qcommon/dw_perf_io.inc"
+          +
+          +#define DW_PERF_PENDING 12
+          +/* Separate draw and copy spans for up to 32 world, 8 point and 8 fire cubemaps. */
+          +#define DW_PERF_GPU_SCOPES 768
+          +
+          +typedef struct {
+          +    int kind;
+          +    qboolean ended;
+          +} dwGpuPair_t;
+          +
+          +typedef struct {
+          +    GLuint queries[DW_PERF_GPU_SCOPES * 2];
+          +    dwGpuPair_t pairs[DW_PERF_GPU_SCOPES];
+          +    unsigned int frame;
+          +    int stamp, count, overflow;
+          +    qboolean pending;
+          +} dwGpuFrame_t;
+          +
+          +static const char *const dwPerfNames[] = {
+          +    "front_fixtures", "front_point_shadow", "front_world_shadow", "front_fire_shadow",
+          +    "front_csm", "front_view", "draw_world", "draw_sky", "draw_point_shadow",
+          +    "draw_world_shadow", "draw_fire_shadow", "draw_csm", "draw_other", "copy_shadow",
+          +    "resolve", "ssao_ssgi", "bloom_extract", "sun_vol", "local_vol", "fire_vol",
+          +    "tonemap", "bloom_final", "sun_rays", "final_fx", "finish_gl", "present", "flare_readback"
+          +};
+          +
+          +static dwPerfFile_t dwRenderLog, dwGpuLog;
+          +static PFNGLQUERYCOUNTERPROC dwQueryCounter;
+          +static PFNGLGETQUERYOBJECTUI64VPROC dwQueryResult;
+          +static dwGpuFrame_t dwGpuFrames[DW_PERF_PENDING];
+          +static dwGpuFrame_t *dwGpuCurrent;
+          +static unsigned int dwRenderFrame;
+          +static int dwRenderStamp, dwRenderFlush, dwSettingsStamp;
+          +static uint64_t dwRenderStart;
+          +static double dwCpuTimes[DW_PERF_COUNT];
+          +static unsigned int dwCounts[DW_PERF_COUNTERS];
+          +static float dwCamera[3];
+          +static int dwSceneLights, dwSceneEntities, dwSceneSurfaces;
+          +static int dwDrawStoragePeak, dwDrawStorageCapacity, dwDrawStorageGrowths;
+          +static qboolean dwRenderActive;
+          +
+          +static void DwPerfHeader(dwPerfFile_t *file, const char *prefix)
+          +{
+          +    int i;
+          +    DwPerfWrite(file, "%s", prefix);
+          +    for (i = 0; i < DW_PERF_COUNT; ++i)
+          +        DwPerfWrite(file, "\t%s_ms", dwPerfNames[i]);
+          +    DwPerfWrite(file, "\n");
+          +    DwPerfFlush(file);
+          +}
+          +
+          +static void DwGpuCollect(dwGpuFrame_t *frame)
+          +{
+          +    GLint available = GL_FALSE;
+          +    double times[DW_PERF_COUNT] = {0};
+          +    int i;
+          +    if (!frame->pending)
+          +        return;
+          +    if (frame->count && frame->pairs[frame->count - 1].ended)
+          +        qglGetQueryObjectiv(frame->queries[frame->count * 2 - 1], GL_QUERY_RESULT_AVAILABLE, &available);
+          +    if (!available)
+          +        return;
+          +    for (i = 0; i < frame->count; ++i) {
+          +        GLuint64 start, end;
+          +        if (!frame->pairs[i].ended)
+          +            continue;
+          +        dwQueryResult(frame->queries[2 * i], GL_QUERY_RESULT, &start);
+          +        dwQueryResult(frame->queries[2 * i + 1], GL_QUERY_RESULT, &end);
+          +        if (end >= start)
+          +            times[frame->pairs[i].kind] += (double)(end - start) * 0.000001;
+          +    }
+          +    DwPerfWrite(&dwGpuLog, "frame\t%u\t%d\t%d\t%d", frame->frame, frame->stamp, frame->count, frame->overflow);
+          +    for (i = 0; i < DW_PERF_COUNT; ++i)
+          +        DwPerfWrite(&dwGpuLog, "\t%.3f", times[i]);
+          +    DwPerfWrite(&dwGpuLog, "\n");
+          +    frame->pending = qfalse;
+          +}
+          +
+          +static void DwRenderSettings(void)
+          +{
+          +    static const char *const names[] = {
+          +        "com_maxfps", "r_swapInterval", "r_finish", "r_flares", "r_hdr", "r_postProcess",
+          +        "r_ext_framebuffer_multisample", "r_msaaSelectiveSampleShading", "r_depthPrepass",
+          +        "r_ssao", "r_ssgi", "r_bloomMode", "r_volumetricSun", "r_volumetricSunMode",
+          +        "r_volumetricSunSamples", "r_volumetricLocal", "r_volumetricLocalMode",
+          +        "r_volumetricLocalSamples", "r_volumetricLocalLampMaxActive", "r_volumetricFire",
+          +        "r_volumetricFireMode", "r_volumetricFireMaxActive", "r_dlightMode",
+          +        "r_dlightShadowMaxLights", "r_dlightShadowMapSize", "r_shadowCascadeZFar",
+          +        "r_cubeMapping", "r_parallaxMapping", "r_pbr", "r_drawSunRays"
+          +    };
+          +    unsigned int i;
+          +    DwPerfWrite(&dwRenderLog, "settings\t%u\t%d\t", dwRenderFrame, dwRenderStamp);
+          +    for (i = 0; i < ARRAY_LEN(names); ++i)
+          +        DwPerfWrite(&dwRenderLog, "%s=%d%s", names[i], ri.Cvar_VariableIntegerValue(names[i]),
+          +            i + 1 < ARRAY_LEN(names) ? ";" : "\n");
+          +}
+          +
+          +void DwPerfRenderInit(void)
+          +{
+          +    const char *directory = SDL_getenv("DARKWOLF_PERF_DIR");
+          +    int i;
+          +    if (!directory || !*directory)
+          +        return;
+          +    DwPerfOpen(&dwRenderLog, directory, "render.tsv");
+          +    if (!dwRenderLog.stream)
+          +        return;
+          +    DwPerfHeader(&dwRenderLog, "kind\tframe\tclock_ms\tmap\tx\ty\tz\tlights\tentities\tsurfaces\t"
+          +        "point_views\tworld_shadow_views\tfire_shadow_views\tcsm_views\tflare_reads\t"
+          +        "local_passes\tfire_passes\tcommand_drops\tsurface_buffer_peak\tsurface_buffer_capacity\t"
+          +        "surface_buffer_growths\tquery_status\tcpu_elapsed_ms");
+          +    DwPerfWrite(&dwRenderLog, "device\t%d\t%d\t%d\t%s\t%s\t%s\n", ri.Milliseconds(), glConfig.vidWidth,
+          +        glConfig.vidHeight, glConfig.vendor_string, glConfig.renderer_string, glConfig.version_string);
+          +    dwSettingsStamp = -5000;
+          +    if (!qglGenQueries || !qglGetQueryObjectiv ||
+          +        !(QGL_VERSION_ATLEAST(3, 3) || SDL_GL_ExtensionSupported("GL_ARB_timer_query")))
+          +        return;
+          +    dwQueryCounter = (PFNGLQUERYCOUNTERPROC)SDL_GL_GetProcAddress("glQueryCounter");
+          +    dwQueryResult = (PFNGLGETQUERYOBJECTUI64VPROC)SDL_GL_GetProcAddress("glGetQueryObjectui64v");
+          +    if (!dwQueryCounter || !dwQueryResult) {
+          +        dwQueryCounter = NULL;
+          +        return;
+          +    }
+          +    DwPerfOpen(&dwGpuLog, directory, "gpu.tsv");
+          +    if (!dwGpuLog.stream) {
+          +        dwQueryCounter = NULL;
+          +        return;
+          +    }
+          +    DwPerfHeader(&dwGpuLog, "kind\tframe\tclock_ms\tpairs\toverflow");
+          +    for (i = 0; i < DW_PERF_PENDING; ++i)
+          +        qglGenQueries(ARRAY_LEN(dwGpuFrames[i].queries), dwGpuFrames[i].queries);
+          +}
+          +
+          +void DwPerfRenderShutdown(void)
+          +{
+          +    int i;
+          +    if (dwQueryCounter) {
+          +        for (i = 0; i < DW_PERF_PENDING; ++i) {
+          +            DwGpuCollect(&dwGpuFrames[i]);
+          +            qglDeleteQueries(ARRAY_LEN(dwGpuFrames[i].queries), dwGpuFrames[i].queries);
+          +        }
+          +    }
+          +    memset(dwGpuFrames, 0, sizeof(dwGpuFrames));
+          +    dwQueryCounter = NULL;
+          +    dwGpuCurrent = NULL;
+          +    dwRenderActive = qfalse;
+          +    DwPerfClose(&dwGpuLog);
+          +    DwPerfClose(&dwRenderLog);
+          +}
+          +
+          +void DwPerfRenderBegin(void)
+          +{
+          +    int i;
+          +    if (!dwRenderLog.stream || dwRenderActive)
+          +        return;
+          +    dwRenderFrame++;
+          +    dwRenderStamp = ri.Milliseconds();
+          +    dwRenderStart = SDL_GetPerformanceCounter();
+          +    dwRenderActive = qtrue;
+          +    memset(dwCpuTimes, 0, sizeof(dwCpuTimes));
+          +    memset(dwCounts, 0, sizeof(dwCounts));
+          +    memset(dwCamera, 0, sizeof(dwCamera));
+          +    dwSceneLights = dwSceneEntities = dwSceneSurfaces = 0;
+          +    dwDrawStoragePeak = dwDrawStorageCapacity = dwDrawStorageGrowths = 0;
+          +    if (!dwQueryCounter)
+          +        return;
+          +    for (i = 0; i < DW_PERF_PENDING; ++i) {
+          +        if (dwRenderFrame - dwGpuFrames[i].frame >= 3)
+          +            DwGpuCollect(&dwGpuFrames[i]);
+          +    }
+          +    dwGpuCurrent = &dwGpuFrames[dwRenderFrame % DW_PERF_PENDING];
+          +    if (dwGpuCurrent->pending) {
+          +        dwGpuCurrent = NULL;
+          +        return;
+          +    }
+          +    dwGpuCurrent->frame = dwRenderFrame;
+          +    dwGpuCurrent->stamp = dwRenderStamp;
+          +    dwGpuCurrent->count = dwGpuCurrent->overflow = 0;
+          +}
+          +
+          +void DwPerfScene(void)
+          +{
+          +    if (!dwRenderActive)
+          +        return;
+          +    VectorCopy(tr.refdef.vieworg, dwCamera);
+          +    dwSceneLights = tr.refdef.num_dlights;
+          +    dwSceneEntities = tr.refdef.num_entities;
+          +}
+          +
+          +void DwPerfDrawStorageUsage(int total, int capacity)
+          +{
+          +    if (!dwRenderActive)
+          +        return;
+          +    dwDrawStoragePeak = MAX(dwDrawStoragePeak, total);
+          +    dwDrawStorageCapacity = capacity;
+          +}
+          +
+          +void DwPerfDrawStorageGrowth(int previousCapacity, int capacity)
+          +{
+          +    if (!dwRenderActive)
+          +        return;
+          +    dwDrawStorageGrowths++;
+          +    DwPerfWrite(&dwRenderLog, "surface_buffer_grow\t%u\t%d\t%s\t%d\t%d\t0x%x\n",
+          +        dwRenderFrame, ri.Milliseconds(), tr.world ? tr.world->baseName : "-", previousCapacity, capacity,
+          +        (unsigned int)tr.viewParms.flags);
+          +    DwPerfFlush(&dwRenderLog);
+          +}
+          +
+          +void DwPerfRenderEnd(void)
+          +{
+          +    int now, i;
+          +    if (!dwRenderActive)
+          +        return;
+          +    DwPerfWrite(&dwRenderLog, "frame\t%u\t%d\t%s\t%.1f\t%.1f\t%.1f\t%d\t%d\t%d\t"
+          +        "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%d\t%d\t%d\t%s\t%.3f",
+          +        dwRenderFrame, dwRenderStamp, tr.world ? tr.world->baseName : "-", dwCamera[0], dwCamera[1], dwCamera[2],
+          +        dwSceneLights, dwSceneEntities, dwSceneSurfaces, dwCounts[DW_PERF_DRAW_POINT],
+          +        dwCounts[DW_PERF_DRAW_OCCLUSION], dwCounts[DW_PERF_DRAW_FIRE], dwCounts[DW_PERF_DRAW_CSM],
+          +        dwCounts[DW_PERF_FLARE_READ], dwCounts[DW_PERF_LOCAL_PASS], dwCounts[DW_PERF_FIRE_PASS],
+          +        dwCounts[DW_PERF_DROP], dwDrawStoragePeak, dwDrawStorageCapacity, dwDrawStorageGrowths,
+          +        dwGpuCurrent ? "submitted" : dwQueryCounter ? "queue_full" : "unavailable",
+          +        DwPerfMilliseconds(dwRenderStart, SDL_GetPerformanceCounter()));
+          +    for (i = 0; i < DW_PERF_COUNT; ++i)
+          +        DwPerfWrite(&dwRenderLog, "\t%.3f", dwCpuTimes[i]);
+          +    DwPerfWrite(&dwRenderLog, "\n");
+          +    if (dwGpuCurrent)
+          +        dwGpuCurrent->pending = dwGpuCurrent->count > 0;
+          +    dwGpuCurrent = NULL;
+          +    dwRenderActive = qfalse;
+          +
+          +    now = ri.Milliseconds();
+          +    if (now - dwSettingsStamp >= 5000) {
+          +        DwRenderSettings();
+          +        dwSettingsStamp = now;
+          +    }
+          +    if (now - dwRenderFlush >= 500 || now - dwRenderStamp > 75) {
+          +        DwPerfFlush(&dwRenderLog);
+          +        DwPerfFlush(&dwGpuLog);
+          +        dwRenderFlush = now;
+          +    }
+          +}
+          +
+          +dwPerfScope_t DwPerfBegin(dwPerfStage_t kind, qboolean gpu)
+          +{
+          +    dwPerfScope_t scope = {0, kind, -1};
+          +    if (!dwRenderActive)
+          +        return scope;
+          +    scope.cpu = SDL_GetPerformanceCounter();
+          +    if (gpu && dwGpuCurrent) {
+          +        if (dwGpuCurrent->count < DW_PERF_GPU_SCOPES) {
+          +            scope.query = dwGpuCurrent->count++;
+          +            dwGpuCurrent->pairs[scope.query].kind = kind;
+          +            dwGpuCurrent->pairs[scope.query].ended = qfalse;
+          +            dwQueryCounter(dwGpuCurrent->queries[scope.query * 2], GL_TIMESTAMP);
+          +        } else {
+          +            dwGpuCurrent->overflow++;
+          +        }
+          +    }
+          +    return scope;
+          +}
+          +
+          +void DwPerfEnd(dwPerfScope_t scope)
+          +{
+          +    if (!scope.cpu)
+          +        return;
+          +    if (scope.query >= 0 && dwGpuCurrent) {
+          +        dwQueryCounter(dwGpuCurrent->queries[scope.query * 2 + 1], GL_TIMESTAMP);
+          +        dwGpuCurrent->pairs[scope.query].ended = qtrue;
+          +    }
+          +    dwCpuTimes[scope.kind] += DwPerfMilliseconds(scope.cpu, SDL_GetPerformanceCounter());
+          +    dwCounts[scope.kind]++;
+          +}
+          +
+          +void DwPerfCount(dwPerfStage_t kind)
+          +{
+          +    if (dwRenderActive)
+          +        dwCounts[kind]++;
+          +}
+          diff --git a/SP/code/rend2/tr_flares.c b/SP/code/rend2/tr_flares.c
+          --- a/SP/code/rend2/tr_flares.c
+          +++ b/SP/code/rend2/tr_flares.c
+          @@ -366,7 +366,11 @@ void RB_TestFlare( flare_t *f ) {
+           		}
+           
+           		// read back the z buffer contents
+          -		qglReadPixels( f->windowX, f->windowY, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth );
+          +		{
+          +			dwPerfScope_t scope = DwPerfBegin(DW_PERF_FLARE_READ, qfalse);
+          +			qglReadPixels( f->windowX, f->windowY, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth );
+          +			DwPerfEnd(scope);
+          +		}
+           
+           		// if we're doing multisample rendering, switch to the old FBO
+           		if (tr.msaaResolveFbo)
+          diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+          --- a/SP/code/rend2/tr_init.c
+          +++ b/SP/code/rend2/tr_init.c
+          @@ -2502,6 +2502,7 @@ void R_Init( void ) {
+           		FBO_Init();
+           
+           	GLSL_InitGPUShaders();
+          +	DwPerfRenderInit();
+           
+           	R_InitVaos();
+           
+          diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+          --- a/SP/code/rend2/tr_local.h
+          +++ b/SP/code/rend2/tr_local.h
+          @@ -3337,6 +3338,32 @@ RENDERER BACK END FUNCTIONS
+           =============================================================
+           */
+           
+          +typedef enum {
+          +    DW_PERF_FRONT_FIXTURES, DW_PERF_FRONT_POINT, DW_PERF_FRONT_OCCLUSION, DW_PERF_FRONT_FIRE,
+          +    DW_PERF_FRONT_CSM, DW_PERF_FRONT_VIEW, DW_PERF_DRAW_WORLD, DW_PERF_DRAW_SKY, DW_PERF_DRAW_POINT,
+          +    DW_PERF_DRAW_OCCLUSION, DW_PERF_DRAW_FIRE, DW_PERF_DRAW_CSM, DW_PERF_DRAW_OTHER, DW_PERF_COPY_SHADOW,
+          +    DW_PERF_RESOLVE, DW_PERF_GI, DW_PERF_BLOOM_PRE, DW_PERF_SUN, DW_PERF_LOCAL, DW_PERF_FIRE,
+          +    DW_PERF_TONEMAP, DW_PERF_BLOOM_FINAL, DW_PERF_SUN_RAYS, DW_PERF_FINAL_FX,
+          +    DW_PERF_FINISH, DW_PERF_PRESENT, DW_PERF_FLARE_READ,
+          +    DW_PERF_COUNT, DW_PERF_DROP, DW_PERF_LOCAL_PASS, DW_PERF_FIRE_PASS, DW_PERF_COUNTERS
+          +} dwPerfStage_t;
+          +
+          +typedef struct {
+          +    uint64_t cpu;
+          +    int kind, query;
+          +} dwPerfScope_t;
+          +
+          +void DwPerfRenderInit(void);
+          +void DwPerfRenderShutdown(void);
+          +void DwPerfRenderBegin(void);
+          +void DwPerfRenderEnd(void);
+          +void DwPerfScene(void);
+          +void DwPerfDrawStorageUsage(int total, int capacity);
+          +void DwPerfDrawStorageGrowth(int previousCapacity, int capacity);
+          +dwPerfScope_t DwPerfBegin(dwPerfStage_t kind, qboolean gpu);
+          +void DwPerfEnd(dwPerfScope_t scope);
+          +void DwPerfCount(dwPerfStage_t kind);
+          +
+           void RB_ExecuteRenderCommands( const void *data );
+           
+           /*
+          diff --git a/SP/code/rend2/tr_scene.c b/SP/code/rend2/tr_scene.c
+          --- a/SP/code/rend2/tr_scene.c
+          +++ b/SP/code/rend2/tr_scene.c
+          @@ -6902,6 +6903,7 @@ void RE_RenderScene( const refdef_t *fd ) {
+           	int				startTime;
+           	viewParmFlags_t		sunFlags;
+           	int dlightDiagInjectedIndex;
+          +	dwPerfScope_t scope;
+           
+           	if ( !tr.registered ) {
+           		return;
+          @@ -6918,6 +6920,7 @@ void RE_RenderScene( const refdef_t *fd ) {
+           		ri.Error (ERR_DROP, "R_RenderScene: NULL worldmodel");
+           	}
+           
+          +	scope = DwPerfBegin(DW_PERF_FRONT_FIXTURES, qfalse);
+           	dlightDiagInjectedIndex = R_AddDlightDiagnosticSource(fd);
+           	// REND2_STATIC_LIGHT_PROMOTION_POC_V9_0: append at most two selected static BSP lights
+           	// before RE_BeginScene snapshots the current scene dlight range.
+          @@ -6935,19 +6938,30 @@ void RE_RenderScene( const refdef_t *fd ) {
+           			s_localVolumetricSpotCount * sizeof(localVolumetricSpot_t));
+           
+           	tr.refdef.dlightDiagInjectedIndex = dlightDiagInjectedIndex;
+          +	DwPerfEnd(scope);
+          +	if (!(fd->rdflags & (RDF_NOWORLDMODEL | RDF_SKYBOXPORTAL)))
+          +		DwPerfScene();
+           
+           	// SmileTheory: playing with shadow mapping
+           	if (!( fd->rdflags & RDF_NOWORLDMODEL ) && tr.refdef.num_dlights && r_dlightMode->integer >= 2)
+           	{
+          +		scope = DwPerfBegin(DW_PERF_FRONT_POINT, qfalse);
+           		R_RenderDlightCubemaps(fd);
+          +		DwPerfEnd(scope);
+           	}
+          +	scope = DwPerfBegin(DW_PERF_FRONT_OCCLUSION, qfalse);
+           	R_RenderDlightWorldOcclusion(fd); // Required solid-world visibility, not the optional 3+2 object-shadow pool.
+          +	DwPerfEnd(scope);
+           	R_IFLC_CaptureShadowSlots(fd); // Read-only command diagnostics after actual allocation.
+           	R_ELSS_CaptureShadowSlots(fd);
+           	R_ElectricPhysicalOwnerAuditFrame(fd); // DARKWOLF_ELECTRIC_PHYSICAL_OWNER_AUDIT_V1 read-only post-allocation telemetry.
+           	// DARKWOLF_FIREVOL_OCCLUSION_PRODUCTION_V1: uses only previous-frame accepted selections and never changes FireVol residency/priority.
+           	if (!(fd->rdflags & RDF_NOWORLDMODEL) && r_dlightMode->integer >= 2)
+          +	{
+          +		scope = DwPerfBegin(DW_PERF_FRONT_FIRE, qfalse);
+           		R_RenderFireVolumetricSyntheticShadows(fd);
+          +		DwPerfEnd(scope);
+          +	}
+           
+           	/* playing with more shadows */
+           	if(glRefConfig.framebufferObject && !( fd->rdflags & RDF_NOWORLDMODEL ) && r_shadows->integer == 4)
+          @@ -6955,7 +6969,9 @@ void RE_RenderScene( const refdef_t *fd ) {
+           		R_RenderPshadowMaps(fd);
+           	}
+           
+          +	scope = DwPerfBegin(DW_PERF_FRONT_CSM, qfalse);
+           	sunFlags = R_PrepareSunCascades(fd);
+          +	DwPerfEnd(scope);
+           
+           	// playing with cube maps
+           	// this is where dynamic cubemaps would be rendered
+          @@ -6999,7 +7015,9 @@ void RE_RenderScene( const refdef_t *fd ) {
+           
+           	parms.flags = sunFlags;
+           
+          +	scope = DwPerfBegin(DW_PERF_FRONT_VIEW, qfalse);
+           	R_RenderView( &parms );
+          +	DwPerfEnd(scope);
+           
+           	// DARKWOLF_PCRB_E2E_V0_7_VISIBLE_SURFACE_INFLUENCE_AUDIT
+           	// Finalize only after the normal main-view world/bmodel surfaces have been walked.
+          DW_FILE_instrumentation_patch
+          cat > integration/performance-audit/extend-v2.py <<'DW_FILE_extend_v2_py'
+          from pathlib import Path
+          import re
+          root=Path('source/SP/code')
+          def edit(path, pairs):
+              p=root/path
+              t=p.read_bytes()
+              for old,new in pairs:
+                  old,new=old.encode(),new.encode()
+                  assert t.count(old)==1, (path,old[:150],t.count(old))
+                  t=t.replace(old,new,1)
+              p.write_bytes(t)
+          edit('rend2/tr_init.c',[('\t\tR_ShutdownVaos();\n\t\tGLSL_ShutdownGPUShaders();','\t\tR_ShutdownVaos();\n\t\tDwPerfRenderShutdown();\n\t\tGLSL_ShutdownGPUShaders();')])
+          edit('rend2/tr_local.h',[
+          ('DW_PERF_COUNT, DW_PERF_DROP, DW_PERF_LOCAL_PASS, DW_PERF_FIRE_PASS, DW_PERF_COUNTERS','DW_PERF_COUNT, DW_PERF_DROP, DW_PERF_LOCAL_PASS, DW_PERF_FIRE_PASS,\n    DW_PERF_CACHE_HIT, DW_PERF_CACHE_LATE_HIT, DW_PERF_CACHE_CAPTURE, DW_PERF_COUNTERS')])
+          edit('rend2/tr_main.c',[
+          ('\ttr.refdef.drawSurfs = buffer->surfaces;\n}', '\ttr.refdef.drawSurfs = buffer->surfaces;\n\tDwPerfDrawStorageGrowth(count, capacity);\n}'),
+          ('\t//ri.Printf(PRINT_ALL, "firstDrawSurf %d numDrawSurfs %d\\n", (int)(drawSurfs - tr.refdef.drawSurfs), numDrawSurfs);','\tDwPerfDrawStorageUsage(tr.refdef.numDrawSurfs, R_DrawSurfCapacity());\n\t//ri.Printf(PRINT_ALL, "firstDrawSurf %d numDrawSurfs %d\\n", (int)(drawSurfs - tr.refdef.drawSurfs), numDrawSurfs);'),
+          ('\t\t\t\tactive[j] = qtrue;\n\t\t\t\ttr.refdef.dlightWorldSlot[i] = j;', '\t\t\t\tDwPerfCount(DW_PERF_CACHE_HIT);\n\t\t\t\tactive[j] = qtrue;\n\t\t\t\ttr.refdef.dlightWorldSlot[i] = j;'),
+          ('\t\t\t\t\tslot = j;\n\t\t\t\t\tbreak;\n\t\t\t\t}\n\t\t}\n\t\tif (slot < 0)\n\t\t{\n\t\t\tunsigned int oldest = ~0u;', '\t\t\t\t\tDwPerfCount(DW_PERF_CACHE_LATE_HIT);\n\t\t\t\t\tslot = j;\n\t\t\t\t\tbreak;\n\t\t\t\t}\n\t\t}\n\t\tif (slot < 0)\n\t\t{\n\t\t\tunsigned int oldest = ~0u;\n\t\t\tDwPerfCount(DW_PERF_CACHE_CAPTURE);')])
+          # Move the counter after declarations instead of inserting a statement among them if necessary:
+          # Win64 uses the same C99-compatible compiler as Production.
+          edit('rend2/tr_dw_perf.inc',[
+          ('int stamp, count, overflow;', 'int stamp, count, overflow, lastEnd;'),
+          ('static uint64_t dwRenderStart;', 'static uint64_t dwRenderStart, dwLastPresent;\nstatic double dwCollectMs;'),
+          ('if (frame->count && frame->pairs[frame->count - 1].ended)\n        qglGetQueryObjectiv(frame->queries[frame->count * 2 - 1], GL_QUERY_RESULT_AVAILABLE, &available);','if (frame->lastEnd >= 0)\n        qglGetQueryObjectiv(frame->queries[frame->lastEnd], GL_QUERY_RESULT_AVAILABLE, &available);'),
+          ('static void DwPerfHeader(dwPerfFile_t *file, const char *prefix)','static void DwPerfHeader(dwPerfFile_t *file, const char *prefix)'),
+          ('    DwPerfWrite(file, "\\n");\n    DwPerfFlush(file);','    if (file == &dwRenderLog)\n        DwPerfWrite(file, "\\tpresent_interval_ms\\tquery_collect_cpu_ms\\tworld_cache_hits\\tworld_cache_late_hits\\tworld_cache_capture_attempts");\n    DwPerfWrite(file, "\\n");\n    DwPerfFlush(file);'),
+          ('    dwSettingsStamp = -5000;','    dwSettingsStamp = -5000;\n    dwLastPresent = 0;\n    if (SDL_getenv("DARKWOLF_PERF_GPU") && !strcmp(SDL_getenv("DARKWOLF_PERF_GPU"), "0"))\n        return;'),
+          ('    dwDrawStoragePeak = dwDrawStorageCapacity = dwDrawStorageGrowths = 0;\n    if (!dwQueryCounter)','    dwDrawStoragePeak = dwDrawStorageCapacity = dwDrawStorageGrowths = 0;\n    dwCollectMs = 0;\n    if (!dwQueryCounter)'),
+          ('    for (i = 0; i < DW_PERF_PENDING; ++i) {\n        if (dwRenderFrame - dwGpuFrames[i].frame >= 3)\n            DwGpuCollect(&dwGpuFrames[i]);\n    }','    {\n        uint64_t begin = SDL_GetPerformanceCounter();\n        for (i = 0; i < DW_PERF_PENDING; ++i) {\n            if (dwRenderFrame - dwGpuFrames[i].frame >= 3)\n                DwGpuCollect(&dwGpuFrames[i]);\n        }\n        dwCollectMs = DwPerfMilliseconds(begin, SDL_GetPerformanceCounter());\n    }'),
+          ('    dwGpuCurrent->count = dwGpuCurrent->overflow = 0;','    dwGpuCurrent->count = dwGpuCurrent->overflow = 0;\n    dwGpuCurrent->lastEnd = -1;'),
+          ('    int now, i;\n    if (!dwRenderActive)','    int now, i;\n    uint64_t present;\n    double interval;\n    if (!dwRenderActive)'),
+          ('    DwPerfWrite(&dwRenderLog, "frame\\t%u','    present = SDL_GetPerformanceCounter();\n    interval = dwLastPresent ? DwPerfMilliseconds(dwLastPresent, present) : -1.0;\n    dwLastPresent = present;\n    DwPerfWrite(&dwRenderLog, "frame\\t%u'),
+          ('    DwPerfWrite(&dwRenderLog, "\\n");\n    if (dwGpuCurrent)\n        dwGpuCurrent->pending = dwGpuCurrent->count > 0;', '    DwPerfWrite(&dwRenderLog, "\\t%.3f\\t%.3f\\t%u\\t%u\\t%u\\n", interval, dwCollectMs,\n        dwCounts[DW_PERF_CACHE_HIT], dwCounts[DW_PERF_CACHE_LATE_HIT], dwCounts[DW_PERF_CACHE_CAPTURE]);\n    if (dwGpuCurrent)\n        dwGpuCurrent->pending = dwGpuCurrent->lastEnd >= 0;'),
+          ('        dwGpuCurrent->pairs[scope.query].ended = qtrue;','        dwGpuCurrent->pairs[scope.query].ended = qtrue;\n        dwGpuCurrent->lastEnd = scope.query * 2 + 1;')
+          ])
+          # Instrument command execution independently from the existing broader input/commands scope.
+          edit('qcommon/dw_perf_main.inc',[
+          ('static uint64_t dwMainStart, dwMainStep;', 'static uint64_t dwMainStart, dwMainStep, dwCommandStart;\nstatic double dwCommandMs;\nstatic unsigned int dwCommandCount;'),
+          ('"events_ms\\tclient_ms\\ttail_ms\\trequested_frame_ms\\thunk_left_bytes\\n");','"events_ms\\tclient_ms\\ttail_ms\\trequested_frame_ms\\thunk_left_bytes\\tcommand_exec_ms\\tcommand_exec_count\\n");'),
+          ('    memset(dwMainTimes, 0, sizeof(dwMainTimes));','    memset(dwMainTimes, 0, sizeof(dwMainTimes));\n    dwCommandMs = 0; dwCommandCount = 0; dwCommandStart = 0;'),
+          ('static void DwMainEnd(int target)','static void DwMainCommandBegin(void)\n{\n    if (dwMainLog.stream) dwCommandStart = SDL_GetPerformanceCounter();\n}\nstatic void DwMainCommandEnd(void)\n{\n    if (dwCommandStart) {\n        dwCommandMs += DwPerfMilliseconds(dwCommandStart, SDL_GetPerformanceCounter());\n        ++dwCommandCount; dwCommandStart = 0;\n    }\n}\n\nstatic void DwMainEnd(int target)'),
+          ('"frame\\t%d\\t%d\\t%.3f\\t%.3f\\t%.3f\\t%.3f\\t%.3f\\t%.3f\\t%.3f\\t%.3f\\t%d\\t%d\\n",','"frame\\t%d\\t%d\\t%.3f\\t%.3f\\t%.3f\\t%.3f\\t%.3f\\t%.3f\\t%.3f\\t%.3f\\t%d\\t%d\\t%.3f\\t%u\\n",'),
+          ('dwMainTimes[DW_MAIN_TAIL], target, Hunk_MemoryRemaining());','dwMainTimes[DW_MAIN_TAIL], target, Hunk_MemoryRemaining(), dwCommandMs, dwCommandCount);'),
+          ('#define DwMainEnd(target) ((void)0)','#define DwMainEnd(target) ((void)0)\n#define DwMainCommandBegin() ((void)0)\n#define DwMainCommandEnd() ((void)0)')
+          ])
+          p=root/'qcommon/common.c'
+          t=p.read_bytes()
+          start=t.index(b'void Com_Frame( void ) {')
+          end=t.index(b'void Com_Shutdown( void ) {',start)
+          body,count=re.subn(rb'Cbuf_Execute\s*\(\s*\)\s*;',lambda m:b'{ DwMainCommandBegin(); '+m.group()+b' DwMainCommandEnd(); }',t[start:end])
+          assert count>=1, count
+          p.write_bytes(t[:start]+body+t[end:])
+          assert b'if (r_finish->integer != 0)\n\t\t\tglState.finishCalled = qfalse;' in (root/'rend2/tr_flares.c').read_bytes()
+          assert (root/'rend2/tr_main.c').read_bytes().count(b'electricKey[i], brushKey)')==2
+          assert b'R_GrowDrawSurfStorage' in (root/'rend2/tr_main.c').read_bytes()
+          print('Audit V2: accepted optimizations retained; command execution scopes:', count)
+          DW_FILE_extend_v2_py
+          cat > integration/performance-audit/DarkWolf_Performance.ps1 <<'DW_FILE_DarkWolf_Performance_ps1'
+          param([string]$HomePath, [switch]$CpuOnly)
+          $ErrorActionPreference = 'Stop'
+          $Root = $PSScriptRoot
+          $Game = Join-Path $Root 'ioWolfSP_Diagnostics.x64.exe'
+          if (!(Test-Path -LiteralPath $Game -PathType Leaf)) {
+              throw 'Extract the full telemetry ZIP before starting.'
+          }
+          
+          if (!$HomePath) {
+              $candidates = @('DW_IFLC_Clean_Home', 'DW_TM_Fidelity_FINAL_Clean_Home', 'DW_September_FourWeek_Home') |
+                  ForEach-Object { Join-Path $Root $_ } |
+                  Where-Object { Test-Path -LiteralPath $_ -PathType Container }
+              if (@($candidates).Count -eq 1) { $HomePath = @($candidates)[0] }
+              else { $HomePath = (Read-Host 'Enter the fs_homepath used by your normal game launch').Trim('"') }
+          }
+          if (!$HomePath -or !(Test-Path -LiteralPath $HomePath -PathType Container)) {
+              throw 'Select an existing game home folder to keep its graphics settings and saves.'
+          }
+          $GameHome = (Resolve-Path -LiteralPath $HomePath).Path.TrimEnd('\')
+          $LogRoot = Join-Path $Root 'DarkWolf_Performance_Logs'
+          $Session = Join-Path $LogRoot ('capture-{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+          New-Item -ItemType Directory -Path $Session -Force | Out-Null
+          $Started = Get-Date
+          $Utc = $Started.ToUniversalTime().ToString('o')
+          $env:DARKWOLF_PERF_DIR = $Session
+          $env:DARKWOLF_PERF_GPU = if ($CpuOnly) { '0' } else { '1' }
+          Copy-Item -LiteralPath (Join-Path $Root 'PERFORMANCE_TEST_MANIFEST.json') -Destination $Session
+          $launch = ('+set fs_basepath "{0}" +set fs_homepath "{1}" +set cl_renderer rend2 +set r_renderer rend2 +set com_recommendedSet 1' -f $Root, $GameHome)
+          $proc = Start-Process -FilePath $Game -ArgumentList $launch -WorkingDirectory $Root -PassThru
+          Remove-Item Env:DARKWOLF_PERF_DIR
+          Remove-Item Env:DARKWOLF_PERF_GPU
+          "start_utc=`t$Utc`r`npid=`t$($proc.Id)`r`ncpu_only=`t$CpuOnly" | Set-Content -LiteralPath (Join-Path $Session 'session.txt') -Encoding UTF8
+          "elapsed_s`tworking_set_bytes`tprivate_bytes`tprocess_cpu_seconds" | Set-Content -LiteralPath (Join-Path $Session 'memory.tsv') -Encoding ASCII
+          "elapsed_s`tmodule`tbase_hex`tsize_bytes" | Set-Content -LiteralPath (Join-Path $Session 'modules.tsv') -Encoding UTF8
+          $gpuFile = Join-Path $Session 'gpu-memory.tsv'
+          "elapsed_s`tinstance`tdedicated_bytes`tshared_bytes`tlocal_bytes`tnonlocal_bytes" |
+              Set-Content -LiteralPath $gpuFile -Encoding UTF8
+          $gpuCounterAvailable = $true
+          $nextGpuSample = 2
+          $pidPrefix = "pid_$($proc.Id)_"
+          $seen = @{}
+          $everSampled = $false
+          $timer = [Diagnostics.Stopwatch]::StartNew()
+          Write-Host "Recording to $Session"
+          while (!$proc.WaitForExit(1000)) {
+              $elapsed = [int]$timer.Elapsed.TotalSeconds
+              try {
+                  $proc.Refresh()
+                  "${elapsed}`t$($proc.WorkingSet64)`t$($proc.PrivateMemorySize64)`t$([int]$proc.TotalProcessorTime.TotalSeconds)" |
+                      Add-Content -LiteralPath (Join-Path $Session 'memory.tsv') -Encoding ASCII
+                  if (!$everSampled -or ($elapsed % 5) -eq 0) {
+                      foreach ($module in $proc.Modules) {
+                          $key = '{0}:{1:X}' -f $module.ModuleName, $module.BaseAddress.ToInt64()
+                          if (!$seen.ContainsKey($key)) {
+                              $seen[$key] = $true
+                              "{0}`t{1}`t{2:X}`t{3}" -f $elapsed, $module.ModuleName, $module.BaseAddress.ToInt64(), $module.ModuleMemorySize |
+                                  Add-Content -LiteralPath (Join-Path $Session 'modules.tsv') -Encoding UTF8
+                          }
+                      }
+                      $everSampled = $true
+                  }
+              } catch {
+                  if ($proc.HasExited) { break }
+              }
+              if ($gpuCounterAvailable -and $elapsed -ge $nextGpuSample) {
+                  $nextGpuSample = $elapsed + 5
+                  try {
+                      $gpuRows = @(Get-CimInstance -ClassName Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -OperationTimeoutSec 3 | Where-Object { $_.Name.StartsWith($pidPrefix, [StringComparison]::OrdinalIgnoreCase) })
+                      if ($gpuRows.Count -eq 0) { "$elapsed`tno_process_instance" | Add-Content -LiteralPath $gpuFile -Encoding UTF8 }
+                      foreach ($row in $gpuRows) {
+                          if (!$row.Name.StartsWith($pidPrefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                          "$elapsed`t$($row.Name)`t$($row.DedicatedUsage)`t$($row.SharedUsage)`t$($row.LocalUsage)`t$($row.NonLocalUsage)" |
+                              Add-Content -LiteralPath $gpuFile -Encoding UTF8
+                      }
+                  } catch {
+                      $gpuCounterAvailable = $false
+                      "$elapsed`tunavailable" | Add-Content -LiteralPath $gpuFile -Encoding UTF8
+                  }
+              }
+          }
+          "stop_utc=`t$([DateTime]::UtcNow.ToString('o'))`r`nexit_dec=`t$($proc.ExitCode)`r`nexit_hex=`t$($proc.ExitCode.ToString('X8'))" |
+              Add-Content -LiteralPath (Join-Path $Session 'session.txt') -Encoding UTF8
+          Start-Sleep -Seconds 2
+          $out = Join-Path $Session 'windows-events.tsv'
+          "utc`tprovider`tid`tfields" | Set-Content -LiteralPath $out -Encoding UTF8
+          foreach ($event in (Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000; StartTime=$Started} -ErrorAction SilentlyContinue)) {
+              $xml = [xml]$event.ToXml()
+              $data = @{}
+              foreach ($item in $xml.Event.EventData.Data) { $data[$item.Name] = [string]$item.'#text' }
+              if ($data['AppName'] -ne 'ioWolfSP_Diagnostics.x64.exe') { continue }
+              if ($data['ProcessId'] -and $data['ProcessId'] -ne ('0x{0:x}' -f $proc.Id)) { continue }
+              $fields = @('AppName', 'ModuleName', 'ExceptionCode', 'FaultingOffset', 'ProcessId') |
+                  ForEach-Object { "$_=$($data[$_])" }
+              "$($event.TimeCreated.ToUniversalTime().ToString('o'))`t$($event.ProviderName)`t$($event.Id)`t$($fields -join ';')" |
+                  Add-Content -LiteralPath $out -Encoding UTF8
+          }
+          foreach ($event in (Get-WinEvent -FilterHashtable @{LogName='System'; Id=4101; StartTime=$Started} -ErrorAction SilentlyContinue)) {
+              "$($event.TimeCreated.ToUniversalTime().ToString('o'))`t$($event.ProviderName)`t$($event.Id)`tdisplay_driver_reset" |
+                  Add-Content -LiteralPath $out -Encoding UTF8
+          }
+          if (Test-Path -LiteralPath $Session) {
+              $Archive = "$Session.zip"
+              Compress-Archive -LiteralPath $Session -DestinationPath $Archive -CompressionLevel Optimal
+              Write-Host "Capture complete. Send this ZIP: $Archive"
+          }
+          
+          DW_FILE_DarkWolf_Performance_ps1
+          cat > integration/performance-audit/RUN_DARKWOLF_PERF.bat <<'DW_FILE_RUN_DARKWOLF_PERF_bat'
+          @echo off
+          setlocal DisableDelayedExpansion
+          "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0DarkWolf_Performance.ps1" "%~1"
+          if errorlevel 1 pause
+          DW_FILE_RUN_DARKWOLF_PERF_bat
+          cat > integration/performance-audit/package.py <<'DW_FILE_package_py'
+          """Create one diagnostic Win64 package over the verified Production runtime."""
+          from argparse import ArgumentParser
+          import json
+          from pathlib import Path
+          import re
+          import struct
+          import subprocess
+          import sys
+          from tempfile import TemporaryDirectory
+          
+          DOCS = Path(__file__).resolve().parent
+          sys.path.insert(0, str(DOCS.parent / 'localvol-production'))
+          from prepare import (BUNDLED_IMPORTS, SYSTEM_IMPORTS, RUNTIME_SUFFIXES, VOLUMETRIC_SHADERS,
+                               checksum_index, digest, inspect_binaries, inspect_configs, unpack, write_zip)
+          
+          BASE_RUN = 46243021766
+          BASE_COMMIT = 'e18d9ea309d87b00b5d07c4035861a6b57d4e1da'
+          BASE_ZIP = 'd1f4ef1d227c650154db6838ccb0c2704643f59165d71fe983aa99a0ea9ffe55'
+          BASE_INDEX = 'c302ebf4887a78d3dae719b39f3636ad01775e483f4474c451e645ddd2a91715'
+          RENDERER = 'renderer_sp_rend2_x64.dll'
+          ENGINE = 'ioWolfSP_Diagnostics.x64.exe'
+          ADDED = {'SP/code/qcommon/dw_perf_main.inc', 'SP/code/qcommon/dw_perf_io.inc', 'SP/code/rend2/tr_dw_perf.inc'}
+          CHANGED = {'SP/code/qcommon/common.c'} | {f'SP/code/rend2/{name}' for name in (
+              'tr_backend.c', 'tr_cmds.c', 'tr_flares.c', 'tr_init.c', 'tr_local.h', 'tr_main.c', 'tr_scene.c'
+          )}
+          
+          
+          def main():
+              parser = ArgumentParser(description=__doc__)
+              for name in ('baseline', 'engine', 'renderer', 'source', 'output'):
+                  parser.add_argument(name, type=Path)
+              parser.add_argument('--commit', required=True)
+              parser.add_argument('--run', type=int, required=True)
+              args = parser.parse_args()
+          
+              assert digest(args.baseline.read_bytes()) == BASE_ZIP
+              base = unpack(args.baseline)
+              assert base['SHA256SUMS.txt'] == checksum_index({n: d for n, d in base.items() if n != 'SHA256SUMS.txt'})
+              production = json.loads(base['PRODUCTION_MANIFEST.json'])
+              assert production['promotion_run'] == BASE_RUN and production['promotion_commit'] == BASE_COMMIT
+              index = (args.source / 'SOURCE_SHA256SUMS.txt').read_bytes()
+              assert digest(index) == production['source_index_sha256']
+              assert production['accepted_optimizations'] == ['PERF-01','PERF-04A','PERF-03']
+              indexed = dict((name, sha) for sha, name in (line.split('  ', 1) for line in index.decode().splitlines()))
+              assert {name for name, old in indexed.items() if digest((args.source / name).read_bytes()) != old} == CHANGED
+              source_paths = {p.relative_to(args.source).as_posix() for p in (args.source / 'SP').rglob('*')
+                              if p.is_file() and p.relative_to(args.source / 'SP').parts[0] != 'build'}
+              assert source_paths == indexed.keys() | ADDED
+              runtime = {n: d for n, d in base.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}
+              assert len(runtime) == 30
+              inspect_configs(runtime)
+          
+              renderer = args.renderer.read_bytes()
+              engine = args.engine.read_bytes()
+              assert b'DARKWOLF_PERF_DIR' in engine and b'DARKWOLF_PERF_DIR' in renderer
+              assert renderer != runtime[RENDERER]
+              for name in VOLUMETRIC_SHADERS:
+                  shader = (args.source / f'SP/code/rend2/glsl/{name}.glsl').read_bytes()
+                  assert b''.join(line.rstrip() + b'\n' for line in shader.splitlines()) in renderer, name
+          
+              expected = production['binary_and_import_audit']
+              expected[RENDERER]['sha256'] = digest(renderer)
+              runtime[RENDERER] = renderer
+              with TemporaryDirectory() as directory:
+                  inspect_binaries(Path(directory), runtime, {'architecture_and_imports': expected})
+              offset, = struct.unpack_from('<I', engine, 0x3c)
+              assert engine[:2] == b'MZ' and engine[offset:offset + 4] == b'PE\x00\x00'
+              assert struct.unpack_from('<H', engine, offset + 4) == (0x8664,)
+              assert struct.unpack_from('<H', engine, offset + 24) == (0x20b,)
+              imports = {name.lower() for name in re.findall(r'^\s*DLL Name:\s*(\S+)', subprocess.check_output(
+                  ['objdump', '-p', args.engine], text=True), re.M)}
+              assert imports <= SYSTEM_IMPORTS | BUNDLED_IMPORTS, imports
+              assert {name for name in runtime if runtime[name] != base[name]} == {RENDERER}
+          
+              files = dict(base)
+              files.update(runtime)
+              files[ENGINE] = engine
+              for name in ['RUN_DARKWOLF_PERF.bat', 'DarkWolf_Performance.ps1', 'README_RU.md', 'PERFORMANCE_AUDIT_RU.md']:
+                  files[name] = (DOCS / name).read_bytes()
+              files['docs/AUDIT_V2_BASE_PRODUCTION_MANIFEST.json'] = files.pop('PRODUCTION_MANIFEST.json')
+              files.pop('PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md')
+              files['PERFORMANCE_TEST_MANIFEST.json'] = (json.dumps({
+                  'status': 'PERFORMANCE_AUDIT_V2',
+                  'previous_diagnostic_run': 46119875681,
+                  'base_run': BASE_RUN,
+                  'base_commit': BASE_COMMIT,
+                  'base_zip_sha256': BASE_ZIP,
+                  'base_source_index_sha256': digest(index),
+                  'diagnostic_run': args.run,
+                  'diagnostic_commit': args.commit,
+                  'patch_sha256': digest((DOCS / 'instrumentation.patch').read_bytes()),
+                  'audit_extension_sha256': digest((DOCS / 'extend-v2.py').read_bytes()),
+                  'accepted_optimizations': production['accepted_optimizations'],
+                  'source_paths': sorted(CHANGED | ADDED),
+                  'renderer_sha256': digest(renderer),
+                  'diagnostic_engine_sha256': digest(engine),
+                  'diagnostic_engine_imports': sorted(imports),
+                  'baseline_runtime_files_preserved': {name: digest(data) for name, data in runtime.items() if name != RENDERER},
+              }, indent=2) + '\n').encode()
+              files.pop('SHA256SUMS.txt')
+              files['SHA256SUMS.txt'] = checksum_index(files)
+              args.output.parent.mkdir(parents=True, exist_ok=True)
+              write_zip(args.output, files, root=args.output.stem)
+              args.output.with_suffix('.zip.sha256').write_text(
+                  f'{digest(args.output.read_bytes())}  {args.output.name}\n', encoding='utf-8')
+              print('Verified all shaders are unchanged in the source tree, 29 original runtime files, and two diagnostic PE binaries.')
+          
+          
+          if __name__ == '__main__':
+              main()
+          DW_FILE_package_py
+          cat > integration/performance-audit/README_RU.md <<'DW_FILE_README_RU_md'
+          # DarkWolf Rend2 — Performance Audit V2
+          
+          Диагностическая сборка, не Production. База: PERF-03 Clean Production, Run 46243021766. Принятые PERF-01, PERF-04A, PERF-03 сохранены. Новых оптимизаций нет.
+          
+          1. Создайте отдельную копию рабочей игры с оригинальными игровыми PK3. Распакуйте архив диагностики в неё. Не заменяйте рабочий Production.
+          2. Запустите RUN_DARKWOLF_PERF.bat и укажите существующий fs_homepath с обычными настройками. Не меняйте графические настройки, разрешение, com_maxfps и r_finish.
+          3. Пройдите те же участки Escape1, Crypt1, Factory и Rocket, которые использовались в исходном тесте. На каждой карте желательно 1–2 минуты, повторяйте повороты камеры, двери, лампы и динамические тени. Отдельно отмечайте загрузки карт.
+          4. Закройте игру штатно. Скрипт создаст ZIP capture-*.zip в DarkWolf_Performance_Logs. Передайте его для анализа.
+          
+          Для дополнительного CPU-only прогона: PowerShell -NoProfile -ExecutionPolicy Bypass -File .\DarkWolf_Performance.ps1 -HomePath "путь" -CpuOnly. Сравнение full vs CPU-only помогает оценить накладные расходы GPU query. Не используйте обычный EXE для записи.
+          
+          render.tsv: интервалы завершения вызовов swap на CPU (не момент физического вывода), стоимость сбора GPU query, попадания и повторные попадания world cache, попытки нового захвата, DrawSurfs, CPU scopes.
+          gpu.tsv: длительность отдельных GPU-проходов, timestamp queries без принудительного ожидания. Сумма проходов не равна полному GPU frametime; пропущенные результаты не считать нулём.
+          engine.tsv: CPU frame, limiter, input_commands и отдельно Cbuf_Execute. 
+          memory.tsv / gpu-memory.tsv: RAM, доступные системные счётчики видеопамяти; недоступность отмечается, не считать нулём.
+          Логи могут содержать пути к файлам и сообщения об ошибках. Проверяйте архив перед передачей.
+          DW_FILE_README_RU_md
+          cat > integration/performance-audit/PERFORMANCE_AUDIT_RU.md <<'DW_FILE_PERFORMANCE_AUDIT_RU_md'
+          # DarkWolf Rend2 — Performance Audit V2
+          
+          Диагностическая сборка, не Production. База: PERF-03 Clean Production, Run 46243021766. Принятые PERF-01, PERF-04A, PERF-03 сохранены. Новых оптимизаций нет.
+          
+          1. Создайте отдельную копию рабочей игры с оригинальными игровыми PK3. Распакуйте архив диагностики в неё. Не заменяйте рабочий Production.
+          2. Запустите RUN_DARKWOLF_PERF.bat и укажите существующий fs_homepath с обычными настройками. Не меняйте графические настройки, разрешение, com_maxfps и r_finish.
+          3. Пройдите те же участки Escape1, Crypt1, Factory и Rocket, которые использовались в исходном тесте. На каждой карте желательно 1–2 минуты, повторяйте повороты камеры, двери, лампы и динамические тени. Отдельно отмечайте загрузки карт.
+          4. Закройте игру штатно. Скрипт создаст ZIP capture-*.zip в DarkWolf_Performance_Logs. Передайте его для анализа.
+          
+          Для дополнительного CPU-only прогона: PowerShell -NoProfile -ExecutionPolicy Bypass -File .\DarkWolf_Performance.ps1 -HomePath "путь" -CpuOnly. Сравнение full vs CPU-only помогает оценить накладные расходы GPU query. Не используйте обычный EXE для записи.
+          
+          render.tsv: интервалы завершения вызовов swap на CPU (не момент физического вывода), стоимость сбора GPU query, попадания и повторные попадания world cache, попытки нового захвата, DrawSurfs, CPU scopes.
+          gpu.tsv: длительность отдельных GPU-проходов, timestamp queries без принудительного ожидания. Сумма проходов не равна полному GPU frametime; пропущенные результаты не считать нулём.
+          engine.tsv: CPU frame, limiter, input_commands и отдельно Cbuf_Execute. 
+          memory.tsv / gpu-memory.tsv: RAM, доступные системные счётчики видеопамяти; недоступность отмечается, не считать нулём.
+          Логи могут содержать пути к файлам и сообщения об ошибках. Проверяйте архив перед передачей.
+          DW_FILE_PERFORMANCE_AUDIT_RU_md
+          git -C source init -q
+          patch="$PWD/integration/performance-audit/instrumentation.patch"
+          git -C source apply --check --whitespace=error-all "$patch"
+          git -C source apply --whitespace=error-all "$patch"
+          python3 -B integration/performance-audit/extend-v2.py
+
+      - name: Install MinGW and existing shader verification tools
+        timeout-minutes: 7
+        run: |
+          opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20
+                -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${opts[@]}" update
+          sudo apt-get "${opts[@]}" install -y --no-install-recommends \
+            build-essential git jq unzip zip file glslang-tools \
+            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64
+
+      - name: Verify production sun, point-light state and GLSL variants
+        run: |
+          python3 -B integration/forcesun-transition/check.py source
+          python3 -B integration/sun-volumetric-edge/check-shaders.py source
+          python3 -B integration/localvol-lamps/check-shaders.py source
+
+      - name: Compile Win64 with the accepted MinGW release configuration
+        run: |
+          mkdir -p logs
+          make -C source/SP -j4 release VERSION=1.51d-SP_DarkWolf-Lamp-Control-V12-Exact-Visible \
+            PLATFORM=mingw32 ARCH=x86_64 BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 \
+            BUILD_GAME_QVM=0 BUILD_BASEGAME=1 BUILD_RENDERER_REND2=1 USE_RENDERER_DLOPEN=1 \
+            CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix \
+            WINDRES=x86_64-w64-mingw32-windres > logs/win64.log 2>&1 \
+            || { tail -150 logs/win64.log; exit 1; }
+
+      - name: Package complete test runtime over the approved Win64 ZIP
+        run: |
+          build=source/SP/build/release-mingw32-x86_64
+          mkdir -p symbols
+          for module in ioWolfSP.x64.exe renderer_sp_rend2_x64.dll; do
+            cp "$build/$module" "symbols/$module"
+            x86_64-w64-mingw32-strip --strip-debug "$build/$module"
+          done
+          python3 integration/performance-audit/package.py incoming/base.zip \
+            "$build/ioWolfSP.x64.exe" "$build/renderer_sp_rend2_x64.dll" \
+            source dist/DarkWolf_Rend2_Performance_Audit_V2_Win64.zip \
+            --commit "$GITHUB_SHA" --run "$GITHUB_RUN_ID"
+          (cd dist && sha256sum -c *.zip.sha256)
+
+      - name: Upload verified test ZIP and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Performance_Audit_V2_Win64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload compiler log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Performance_Audit_V2_Build_Log
+          path: |
+            logs/win64.log
+            symbols/*
+          if-no-files-found: ignore
+
+  release:
+    needs: build
+    if: github.repository == 'jaha2002-stack/iortcw-rend2-build' && github.ref == 'refs/heads/audit/dw-performance-v2-20261129'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-performance-audit-v2-20261129
+    steps:
+      - name: Verify assets and publish a separate test release
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name DarkWolf_Rend2_Performance_Audit_V2_Win64 --dir dist
+          cd dist
+          sha256sum -c *.zip.sha256
+          api="repos/$GITHUB_REPOSITORY/releases"
+          release_id="$(gh api "$api?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) | .id')"
+          if [[ -z "$release_id" ]]; then
+            release_id="$(gh api --method POST "$api" \
+              -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" -F draft=true -F prerelease=true \
+              -f name='DarkWolf Rend2 — Performance Audit V2 (Win64)' \
+              -f body='Diagnostic-only Audit V2 from accepted PERF-03 Clean Production (PERF-01, PERF-04A, PERF-03). Adds present intervals, cache lookup/capture counters, command execution, GPU query collection metrics and automatic ZIP capture. No new rendering optimization. Run RUN_DARKWOLF_PERF.bat.' \
+              --jq .id)"
+          fi
+          release="$api/$release_id"
+          gh api "$release" | jq -e --arg tag "$TAG" --arg commit "$GITHUB_SHA" '
+            .tag_name == $tag and .target_commitish == $commit and .draft'
+          for file in *; do
+            expected="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            actual="$(gh api "$release" | jq -r --arg name "$file" '.assets[] | select(.name == $name) | .digest')"
+            if [[ -z "$actual" ]]; then
+              for attempt in 1 2 3; do
+                if gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY"; then
+                  break
+                fi
+                sleep 3
+              done
+            fi
+            gh api "$release" | jq -e --arg name "$file" --arg checksum "$expected" '
+              any(.assets[]; .name == $name and .state == "uploaded" and .digest == $checksum)'
+          done
+          gh api --method PATCH "$release" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
