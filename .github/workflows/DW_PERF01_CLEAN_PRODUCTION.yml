@@ -1,0 +1,133 @@
+name: DarkWolf PERF-01 Clean Production Promotion
+on:
+  push:
+    branches: [release/dw-perf01-clean-production-20261129]
+    paths: ['.github/workflows/DW_PERF01_CLEAN_PRODUCTION.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: darkwolf-perf01-clean-production-20261129
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify owner-approved build and exact release assets
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          gh api "$api/actions/runs/46239348261" | jq -e '.conclusion=="success" and .head_sha=="5a113713a6e58c94853db122f3fcfea33c31344f"'
+          gh api "$api/actions/runs/46239348261/artifacts" | jq -e 'any(.artifacts[]; .id==15300824601 and .digest=="sha256:139728f5ca3cfd3a4d5f9a39b27ff400b34d16b3e4f6c2d9a45a3bef4840b079")'
+          gh api "$api/releases/tags/dw-perf01-flare-finish-test-20261129" | jq -e '.target_commitish=="5a113713a6e58c94853db122f3fcfea33c31344f" and .prerelease and (.draft|not) and any(.assets[]; .id==807544134 and .digest=="sha256:fd3b200a676af6b1668719e1814ac5610f14f6664fe663543c9097932840d2bf")'
+          mkdir incoming
+          gh release download dw-perf01-flare-finish-test-20261129 -R "$GITHUB_REPOSITORY" -D incoming
+          gh run download 46239348261 -R "$GITHUB_REPOSITORY" -n DarkWolf_Rend2_PERF01_Flare_Finish_Test_Win64 -D artifact
+          cmp incoming/*.zip artifact/*.zip
+          cmp incoming/*.sha256 artifact/*.sha256
+          (cd incoming && sha256sum -c *.sha256)
+          echo 'fd3b200a676af6b1668719e1814ac5610f14f6664fe663543c9097932840d2bf  incoming/DarkWolf_Rend2_PERF01_Flare_Finish_Test_Win64.zip' | sha256sum -c
+          base=https://github.com/$GITHUB_REPOSITORY/releases/download/darkwolf-localvol-lamp-coverage-clean-production-20261127
+          curl -fLsS --retry 3 "$base/DarkWolf_Rend2_LocalVol_Lamp_Coverage_Exact_Renderer_Source.tar.gz" -o incoming/source.tar.gz
+          curl -fLsS --retry 3 "$base/DarkWolf_Rend2_LocalVol_Lamp_Coverage_Clean_Production_Win64.zip" -o incoming/base.zip
+          cat <<'SUMS' | sha256sum -c
+          c0a30c1f1b43f2e0c87bf06e947bc10dcad061f7498858298aef25190a59c89b  incoming/source.tar.gz
+          1cdf83aed0a0d740b028a62797fce3238d8e02cddff793845505ead9656ebacb  incoming/base.zip
+          SUMS
+          mkdir source dist
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+      - name: Promote all accepted runtime files byte for byte and restore exact source
+        run: |
+          python3 -B - <<'PY'
+          import os, json, sys, subprocess
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          sys.path.insert(0, 'integration/localvol-production')
+          from prepare import digest, unpack, checksum_index, inspect_configs, inspect_binaries, write_zip, write_source_archive, RUNTIME_SUFFIXES, VOLUMETRIC_SHADERS
+          test=unpack(Path('incoming/DarkWolf_Rend2_PERF01_Flare_Finish_Test_Win64.zip'))
+          base=unpack(Path('incoming/base.zip'))
+          for files in (test,base):
+              assert files['SHA256SUMS.txt']==checksum_index({n:d for n,d in files.items() if n!='SHA256SUMS.txt'})
+          m=json.loads(test['PERF01_TEST_MANIFEST.json'])
+          assert str(m['test_run'])=='46239348261' and m['test_commit']=='5a113713a6e58c94853db122f3fcfea33c31344f'
+          assert m['base_run']==45990828104
+          assert m['changed_source_files']==['SP/code/rend2/tr_flares.c']
+          renderer='renderer_sp_rend2_x64.dll'
+          runtime={n:d for n,d in test.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}
+          assert len(runtime)==30 and runtime.keys()=={n for n in base if Path(n).suffix.lower() in RUNTIME_SUFFIXES}
+          assert {n for n,d in runtime.items() if d!=base[n]}=={renderer}
+          assert digest(runtime[renderer])==m['renderer_sha256']
+          assert m['unchanged_runtime_sha256']=={n:digest(d) for n,d in runtime.items() if n!=renderer}
+          assert digest(test['PERF01.patch'])==m['patch_sha256']
+          Path('accepted.patch').write_bytes(test['PERF01.patch'])
+          subprocess.run(['git','-C','source','init','-q'],check=True)
+          for opts in (['--check'],[]):
+              subprocess.run(['git','-C','source','apply',*opts,'--whitespace=error-all',str(Path('accepted.patch').resolve())],check=True)
+          src=Path('source')
+          prior={n:h for h,n in (l.split('  ',1) for l in (src/'SOURCE_SHA256SUMS.txt').read_text().splitlines())}
+          sources={n:(src/n).read_bytes() for n in prior}
+          assert {n for n,d in sources.items() if digest(d)!=prior[n]}=={'SP/code/rend2/tr_flares.c'}
+          index=checksum_index(sources)
+          shaders={}
+          for shader in VOLUMETRIC_SHADERS:
+              n=f'SP/code/rend2/glsl/{shader}.glsl'
+              d=sources[n]
+              assert b''.join(l.rstrip()+b'\n' for l in d.splitlines()) in runtime[renderer]
+              shaders[n]=digest(d)
+          inspect_configs(runtime)
+          expected=json.loads(base['PRODUCTION_MANIFEST.json'])['binary_and_import_audit']
+          expected[renderer]['sha256']=digest(runtime[renderer])
+          with TemporaryDirectory() as tmp:
+              audit=inspect_binaries(Path(tmp),runtime,{'architecture_and_imports':expected})
+          out=Path('dist')
+          source_name='DarkWolf_Rend2_PERF01_Exact_Renderer_Source'
+          source_file=out/(source_name+'.tar.gz')
+          extra={p.relative_to(src).as_posix():p.read_bytes() for p in (src/'integration').rglob('*') if p.is_file()}
+          write_source_archive(source_file,{**sources,**extra,'SOURCE_SHA256SUMS.txt':index,'integration/perf01.patch':test['PERF01.patch']},root=source_name)
+          manifest={'status':'CLEAN PRODUCTION — STABLE','promotion_run':int(os.environ['GITHUB_RUN_ID']),
+              'promotion_commit':os.environ['GITHUB_SHA'],'tested_build_run':46239348261,
+              'tested_build_commit':m['test_commit'],'tested_zip_sha256':'fd3b200a676af6b1668719e1814ac5610f14f6664fe663543c9097932840d2bf',
+              'previous_production_run':45990828104,'runtime_recompiled':False,
+              'approval':{'accepted':True,'criteria_passed':10,'criteria_total':10,'scope':'User confirmed fewer freezes and microstutters, higher FPS and smoothness, stable lamps, torches, shadows, LocalVol, SunVol and flares. No numerical FPS benchmark supplied.'},
+              'runtime_files_byte_identical':{n:digest(d) for n,d in runtime.items()},
+              'binary_and_import_audit':audit,'embedded_shader_source_sha256':shaders,
+              'source_index_sha256':digest(index),'exact_renderer_source_sha256':digest(source_file.read_bytes()),
+              'exact_renderer_source_asset':source_file.name,'patch_sha256':m['patch_sha256']}
+          clean={n:d for n,d in test.items() if n not in {'SHA256SUMS.txt','PERF01_TEST_MANIFEST.json','PERF01_README_RU.md','PERF01.patch','README_RU.md','CHANGELOG_RU.md'}}
+          clean['docs/PERF01_ACCEPTED_TEST_MANIFEST.json']=test['PERF01_TEST_MANIFEST.json']
+          clean['docs/PERF01.patch']=test['PERF01.patch']
+          report='# DarkWolf Rend2 PERF-01 Clean Production\n\nПринята сборка 46239348261: 10/10 критериев. Все 30 функциональных файлов сохранены побайтно, без повторной компиляции. Измеренный процент прироста FPS отсутствует. Исходники восстановлены из проверенного снимка и принятого патча. Предыдущий Production 45990828104 не изменён.\n'
+          clean['README_RU.md']=report.encode()
+          clean['CHANGELOG_RU.md']=('# PERF-01\n\nУстранено повторное включение glFinish при r_finish=0.\n\n'+base['CHANGELOG_RU.md'].decode()).encode()
+          clean['PRODUCTION_MANIFEST.json']=(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n').encode()
+          clean['PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md']=report.encode()
+          assert {n:d for n,d in clean.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}==runtime
+          clean['SHA256SUMS.txt']=checksum_index(clean)
+          name='DarkWolf_Rend2_PERF01_Clean_Production_Win64'
+          write_zip(out/(name+'.zip'),clean,root=name)
+          (out/'PRODUCTION_MANIFEST.json').write_bytes(clean['PRODUCTION_MANIFEST.json'])
+          (out/'PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md').write_text(report)
+          (out/'SHA256SUMS.txt').write_bytes(checksum_index({p.name:p.read_bytes() for p in out.iterdir()}))
+          print('PASS: 30 byte-identical accepted runtime files; exact source and accepted patch; no rebuild')
+          PY
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_PERF01_Clean_Production
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+      - name: Publish verified stable release
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title 'DarkWolf Rend2 — PERF-01 Clean Production (Win64)' --notes 'Owner accepted Run 46239348261 (10/10). All 30 runtime files byte-identical; no recompilation. Exact renderer source included. Previous Production retained.' dist/*
+          api="repos/$GITHUB_REPOSITORY/releases/tags/$TAG"
+          id="$(gh api "$api" --jq .id)"
+          for f in dist/*; do
+            expected="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            gh api "$api" | jq -e --arg n "$(basename "$f")" --arg d "$expected" 'any(.assets[]; .name==$n and .digest==$d and .state=="uploaded")'
+          done
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false -F prerelease=false -f make_latest=true --jq .html_url
