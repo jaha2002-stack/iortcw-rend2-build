@@ -1,0 +1,448 @@
+name: DarkWolf PERF-02A Flare Readback Win64 Test
+
+on:
+  push:
+    branches:
+      - fix/dw-perf02a-flare-readback-20261130
+    paths:
+      - '.github/workflows/DW_PERF02A_FLARE_READBACK_WIN64.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: darkwolf-perf02a-flare-readback-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Verify published protected PERF-03 Production
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          gh api "$api/actions/runs/46243021766" | jq -e '.conclusion=="success" and .head_sha=="e18d9ea309d87b00b5d07c4035861a6b57d4e1da"'
+          gh api "$api/releases/462201410" | jq -e '.tag_name=="darkwolf-perf03-clean-production-20261129" and .target_commitish=="e18d9ea309d87b00b5d07c4035861a6b57d4e1da" and (.draft or .prerelease|not)'
+          mkdir incoming
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/darkwolf-perf03-clean-production-20261129"
+          curl -fLsS --retry 3 "$base/DarkWolf_Rend2_PERF03_Clean_Production_Win64.zip" -o incoming/base.zip
+          curl -fLsS --retry 3 "$base/DarkWolf_Rend2_PERF03_Exact_Renderer_Source.tar.gz" -o incoming/source.tar.gz
+          cat <<'SUMS' | sha256sum -c
+          d1f4ef1d227c650154db6838ccb0c2704643f59165d71fe983aa99a0ea9ffe55  incoming/base.zip
+          a86b40ce653bef3a985b77a1710ee79b59d3bcda13bc407b78b537f3c1c56463  incoming/source.tar.gz
+          SUMS
+          mkdir source
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+
+      - name: Apply exact same-view PBO batch with synchronous fallback
+        run: |
+          cat > flare-readback.cfrag <<'DW_FILE'
+          /* PERF-02A: same-view PBO batch. Never reuse depth from another view/frame.
+           * The final read may still wait once; preserve the original visibility/fade. */
+          typedef struct {
+              float sample[MAX_FLARES];
+              byte valid[MAX_FLARES];
+          } flareReadbackBatch_t;
+          
+          static cvar_t *s_flareReadbackMode;
+          static GLuint s_flareDepthPbo;
+          static qboolean s_flareReadbackFailed;
+          static PFNGLFENCESYNCPROC s_flareFence;
+          static PFNGLCLIENTWAITSYNCPROC s_flarePoll;
+          static PFNGLDELETESYNCPROC s_flareDeleteFence;
+          static PFNGLGETBUFFERSUBDATAPROC s_flareGetData;
+          static unsigned int s_flareBatches, s_flareReady, s_flareWait, s_flareFallback;
+          
+          static qboolean RB_FlareDepthBitsValid(uint32_t bits)
+          {
+              /* Normalized GL depth, checked as bits even with -ffast-math. */
+              return bits <= 0x3f800000u ? qtrue : qfalse;
+          }
+          
+          static qboolean RB_FlareDepthEligible(const flare_t *f)
+          {
+              return f->addedFrame >= backEnd.viewParms.frameCount - 1 &&
+                  f->frameSceneNum == backEnd.viewParms.frameSceneNum &&
+                  f->inPortal == backEnd.viewParms.isPortal && (f->flags & 1);
+          }
+          
+          static void RB_FlareReadbackDisable(const char *reason)
+          {
+              if (!s_flareReadbackFailed)
+                  ri.Printf(PRINT_ALL, "PERF-02A: synchronous fallback for this context: %s\n", reason);
+              s_flareReadbackFailed = qtrue;
+              ++s_flareFallback;
+          }
+          
+          void R_ShutdownFlareReadback(void)
+          {
+              if (s_flareDepthPbo && qglDeleteBuffers)
+                  qglDeleteBuffers(1, &s_flareDepthPbo);
+              if (s_flareBatches || s_flareFallback)
+                  ri.Printf(PRINT_ALL, "PERF-02A: batches=%u ready=%u wait=%u fallback=%u\n",
+                      s_flareBatches, s_flareReady, s_flareWait, s_flareFallback);
+              s_flareDepthPbo = 0;
+              s_flareReadbackFailed = qfalse;
+              s_flareFence = NULL;
+              s_flarePoll = NULL;
+              s_flareDeleteFence = NULL;
+              s_flareGetData = NULL;
+              s_flareBatches = s_flareReady = s_flareWait = s_flareFallback = 0;
+              s_flareReadbackMode = NULL;
+          }
+          
+          static void RB_BatchFlareDepth(flareReadbackBatch_t *batch)
+          {
+              flare_t *f, *items[MAX_FLARES];
+              uint32_t raw[MAX_FLARES];
+              int n = 0, i;
+              GLint binding, skipRows, skipPixels, rowLength, swapBytes;
+              FBO_t *oldFbo;
+              GLsync fence = NULL;
+              GLenum status;
+              qboolean ok = qfalse;
+              const char *reason = "PBO transfer failed";
+          
+              memset(batch->valid, 0, sizeof(batch->valid));
+              if (!s_flareReadbackMode || s_flareReadbackMode->integer != 1 ||
+                  s_flareReadbackFailed || r_finish->integer != 0)
+                  return;
+          
+              for (f = r_activeFlares; f; f = f->next) {
+                  if (!RB_FlareDepthEligible(f))
+                      continue;
+                  if (n == MAX_FLARES)
+                      return;
+                  items[n++] = f;
+              }
+              if (!n)
+                  return;
+          
+              if (!s_flareGetData) {
+                  int major = 0, minor = 0;
+                  sscanf(glConfig.version_string, "%d.%d", &major, &minor);
+                  if (major < 3 || (major == 3 && minor < 2) ||
+                      !qglGenBuffers || !qglBindBuffer || !qglBufferData || !qglDeleteBuffers) {
+                      RB_FlareReadbackDisable("GL 3.2/PBO API unavailable");
+                      return;
+                  }
+                  s_flareFence = (PFNGLFENCESYNCPROC)SDL_GL_GetProcAddress("glFenceSync");
+                  s_flarePoll = (PFNGLCLIENTWAITSYNCPROC)SDL_GL_GetProcAddress("glClientWaitSync");
+                  s_flareDeleteFence = (PFNGLDELETESYNCPROC)SDL_GL_GetProcAddress("glDeleteSync");
+                  s_flareGetData = (PFNGLGETBUFFERSUBDATAPROC)SDL_GL_GetProcAddress("glGetBufferSubData");
+                  if (!s_flareFence || !s_flarePoll || !s_flareDeleteFence || !s_flareGetData) {
+                      RB_FlareReadbackDisable("missing GL sync/readback entrypoint");
+                      return;
+                  }
+              }
+          
+              /* Do not change pixel-store state, or interfere with another PBO user. */
+              qglGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &binding);
+              qglGetIntegerv(GL_PACK_SKIP_ROWS, &skipRows);
+              qglGetIntegerv(GL_PACK_SKIP_PIXELS, &skipPixels);
+              qglGetIntegerv(GL_PACK_ROW_LENGTH, &rowLength);
+              qglGetIntegerv(GL_PACK_SWAP_BYTES, &swapBytes);
+              if (binding || skipRows || skipPixels || rowLength || swapBytes)
+                  return;
+              if (qglGetError() != GL_NO_ERROR) {
+                  RB_FlareReadbackDisable("pre-existing GL error");
+                  return;
+              }
+              if (!s_flareDepthPbo) {
+                  qglGenBuffers(1, &s_flareDepthPbo);
+                  if (!s_flareDepthPbo || qglGetError() != GL_NO_ERROR) {
+                      RB_FlareReadbackDisable("PBO allocation failed");
+                      return;
+                  }
+              }
+          
+              /* Initialize to an invalid depth every time; never accept old buffer data. */
+              for (i = 0; i < n; ++i)
+                  raw[i] = 0xffffffffu;
+              oldFbo = glState.currentFBO;
+              if (tr.msaaResolveFbo)
+                  FBO_Bind(tr.msaaResolveFbo);
+              qglBindBuffer(GL_PIXEL_PACK_BUFFER, s_flareDepthPbo);
+              qglBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)(n * sizeof(raw[0])), raw, GL_STREAM_READ);
+              if (qglGetError() != GL_NO_ERROR)
+                  goto cleanup;
+          
+              for (i = 0; i < n; ++i)
+                  qglReadPixels(items[i]->windowX, items[i]->windowY, 1, 1,
+                      GL_DEPTH_COMPONENT, GL_FLOAT, (void *)(uintptr_t)(i * sizeof(raw[0])));
+              if (qglGetError() != GL_NO_ERROR)
+                  goto cleanup;
+              fence = s_flareFence(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+              if (!fence)
+                  goto cleanup;
+          
+              /* Zero-time poll only. If not ready, read this batch once, not stale depth.
+               * GetBufferSubData can block; this is not a cross-frame async algorithm. */
+              status = s_flarePoll(fence, 0, 0);
+              if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED)
+                  ++s_flareReady;
+              else if (status == GL_TIMEOUT_EXPIRED)
+                  ++s_flareWait;
+              else
+                  goto cleanup;
+              ++s_flareBatches;
+              s_flareGetData(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)(n * sizeof(raw[0])), raw);
+              if (qglGetError() != GL_NO_ERROR)
+                  goto cleanup;
+              for (i = 0; i < n; ++i)
+                  if (!RB_FlareDepthBitsValid(raw[i])) {
+                      reason = "invalid or incomplete depth transfer";
+                      goto cleanup;
+                  }
+          
+              /* Publish only a complete current-view batch. */
+              for (i = 0; i < n; ++i) {
+                  int index = (int)(items[i] - r_flareStructs);
+                  memcpy(&batch->sample[index], &raw[i], sizeof(float));
+                  batch->valid[index] = 1;
+              }
+              ok = qtrue;
+          cleanup:
+              if (fence)
+                  s_flareDeleteFence(fence);
+              qglBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+              if (tr.msaaResolveFbo)
+                  FBO_Bind(oldFbo);
+              if (!ok)
+                  RB_FlareReadbackDisable(reason);
+          }
+          DW_FILE
+          cat > apply-perf02a.py <<'DW_FILE'
+          from pathlib import Path
+          import difflib, re
+          root=Path('source')
+          base=root/'SP/code/rend2'
+          files={}
+          def read(name):
+              p=base/name
+              t=p.read_bytes().decode('latin-1')
+              files[name]=t
+              return t
+          def once(t,a,b):
+              assert t.count(a)==1,(a[:150],t.count(a))
+              return t.replace(a,b,1)
+          def save(name,t):
+              (base/name).write_bytes(t.encode('latin-1'))
+          s=read('tr_flares.c')
+          assert 'if (r_finish->integer != 0)\n\t\t\tglState.finishCalled = qfalse;' in s
+          s=once(s,'#include "tr_local.h"','#include "tr_local.h"\n#ifdef USE_LOCAL_HEADERS\n#include "SDL.h"\n#else\n#include <SDL.h>\n#endif')
+          s=once(s,'int flareCoeff;', 'int flareCoeff;\n\n'+Path('flare-readback.cfrag').read_text())
+          s=once(s,'void R_ClearFlares( void ) {\n\tint i;', 'void R_ClearFlares( void ) {\n\tint i;\n\ts_flareReadbackMode = ri.Cvar_Get("r_flareReadbackMode", "1", CVAR_TEMP);')
+          s=once(s,'void RB_TestFlare( flare_t *f ) {','static void RB_TestFlareDepth( flare_t *f, const float *sample ) {')
+          start=s.index('\t\t// if we\'re doing multisample rendering, read from the correct FBO',s.index('static void RB_TestFlareDepth'))
+          end=s.index('\n\t\tscreenZ =',start)
+          legacy=s[start:end]
+          s=s[:start]+'\t\tif (sample) {\n\t\t\tdepth = *sample;\n\t\t} else {\n'+''.join('\t'+l if l.strip() else l for l in legacy.splitlines(True))+'\n\t\t}\n'+s[end:]
+          s=once(s,'\tf->drawIntensity = fade;\n}', '\tf->drawIntensity = fade;\n}\n\nvoid RB_TestFlare( flare_t *f ) {\n\tRB_TestFlareDepth(f, NULL);\n}')
+          s=once(s,'mat4_t    oldmodelview, oldprojection, matrix;', 'mat4_t    oldmodelview, oldprojection, matrix;\n\tflareReadbackBatch_t batch;')
+          s=once(s,'\tRB_AddCoronaFlares();\n','\tRB_AddCoronaFlares();\n\tRB_BatchFlareDepth(&batch);\n')
+          s=once(s,'\t\t\tRB_TestFlare( f );','\t\t\tint index = (int)(f - r_flareStructs);\n\t\t\tif (batch.valid[index])\n\t\t\t\tRB_TestFlareDepth(f, &batch.sample[index]);\n\t\t\telse\n\t\t\t\tRB_TestFlare( f );')
+          assert s.count('qglReadPixels(')==2
+          # Ensure original depth-to-visibility and fading logic is byte-identical.
+          old=files['tr_flares.c']
+          assert s[s.index('\t\tscreenZ ='):s.index('\nvoid RB_TestFlare( flare_t *f )')] == old[old.index('\t\tscreenZ ='):old.index('\n\n\n/*',old.index('\t\tscreenZ ='))]
+          save('tr_flares.c',s)
+          s=read('tr_local.h')
+          s=once(s,'void R_ClearFlares( void );','void R_ClearFlares( void );\nvoid R_ShutdownFlareReadback(void);')
+          save('tr_local.h',s)
+          s=read('tr_init.c')
+          s=once(s,'\t\tR_ShutdownVaos();\n\t\tGLSL_ShutdownGPUShaders();','\t\tR_ShutdownFlareReadback();\n\t\tR_ShutdownVaos();\n\t\tGLSL_ShutdownGPUShaders();')
+          save('tr_init.c',s)
+          assert (base/'tr_main.c').read_bytes().count(b'electricKey[i], brushKey)')==2
+          assert b'R_GrowDrawSurfStorage' in (base/'tr_main.c').read_bytes()
+          diff=''
+          for name,old in files.items():
+              new=(base/name).read_bytes().decode('latin-1')
+              path='SP/code/rend2/'+name
+              diff+='diff --git a/'+path+' b/'+path+'\n'
+              diff+=''.join(difflib.unified_diff(old.splitlines(True),new.splitlines(True),'a/'+path,'b/'+path))
+          Path('PERF02A.patch').write_bytes(diff.encode('latin-1'))
+          print(diff)
+          DW_FILE
+          python3 -B apply-perf02a.py
+          git -C source init -q
+          git -C source apply --reverse --check --whitespace=error-all "$PWD/PERF02A.patch"
+
+      - name: Install the approved Win64 toolchain
+        timeout-minutes: 7
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
+            build-essential git jq unzip zip file glslang-tools \
+            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64
+
+      - name: Verify existing sun, point-light and LocalVol shader invariants
+        run: |
+          python3 -B integration/forcesun-transition/check.py source
+          python3 -B integration/sun-volumetric-edge/check-shaders.py source
+          python3 -B integration/localvol-lamps/check-shaders.py source
+
+      - name: Compile Win64 with the accepted MinGW release configuration
+        run: |
+          mkdir -p logs
+          make -C source/SP -j4 release VERSION=1.51d-SP_DarkWolf-Lamp-Control-V12-Exact-Visible \
+            PLATFORM=mingw32 ARCH=x86_64 BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 \
+            BUILD_GAME_QVM=0 BUILD_BASEGAME=1 BUILD_RENDERER_REND2=1 USE_RENDERER_DLOPEN=1 \
+            CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix \
+            WINDRES=x86_64-w64-mingw32-windres > logs/win64.log 2>&1 \
+            || { tail -150 logs/win64.log; exit 1; }
+
+      - name: Verify only three flare source files changed and package only renderer
+        run: |
+          python3 -B - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import json, os, sys
+          sys.path.insert(0, 'integration/localvol-production')
+          from prepare import (digest, unpack, checksum_index, inspect_configs,
+              inspect_binaries, write_zip, RUNTIME_SUFFIXES, VOLUMETRIC_SHADERS)
+          src = Path('source')
+          index = (src / 'SOURCE_SHA256SUMS.txt').read_bytes()
+          indexed = {n: h for h, n in (line.split('  ', 1) for line in index.decode().splitlines())}
+          changed = {n for n, h in indexed.items() if digest((src / n).read_bytes()) != h}
+          assert changed == {f'SP/code/rend2/{n}' for n in ('tr_init.c','tr_local.h','tr_flares.c')}, changed
+          source_paths = {p.relative_to(src).as_posix() for p in (src / 'SP').rglob('*')
+                          if p.is_file() and 'build' not in p.relative_to(src / 'SP').parts}
+          assert source_paths == indexed.keys(), source_paths ^ indexed.keys()
+          base = unpack(Path('incoming/base.zip'))
+          assert base['SHA256SUMS.txt'] == checksum_index({n: d for n, d in base.items() if n != 'SHA256SUMS.txt'})
+          production = json.loads(base['PRODUCTION_MANIFEST.json'])
+          assert production['promotion_run'] == 46243021766
+          assert production['runtime_recompiled'] == False
+          assert production['accepted_optimizations'] == ['PERF-01','PERF-04A','PERF-03']
+          assert digest(index) == production['source_index_sha256']
+          assert production['promotion_commit'] == 'e18d9ea309d87b00b5d07c4035861a6b57d4e1da'
+          runtime = {n: d for n, d in base.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}
+          assert len(runtime) == 30
+          inspect_configs(runtime)
+          name = 'renderer_sp_rend2_x64.dll'
+          renderer = (src / 'SP/build/release-mingw32-x86_64' / name).read_bytes()
+          assert renderer != runtime[name]
+          for shader in VOLUMETRIC_SHADERS:
+              data = (src / f'SP/code/rend2/glsl/{shader}.glsl').read_bytes()
+              assert b''.join(line.rstrip() + b'\n' for line in data.splitlines()) in renderer, shader
+          expected = production['binary_and_import_audit']
+          expected[name]['sha256'] = digest(renderer)
+          runtime[name] = renderer
+          with TemporaryDirectory() as tmp:
+              inspect_binaries(Path(tmp), runtime, {'architecture_and_imports': expected})
+          assert {n for n, data in runtime.items() if data != base[n]} == {name}
+          files = dict(base)
+          files.update(runtime)
+          files['docs/BASE_PERF03_PRODUCTION_MANIFEST.json'] = files.pop('PRODUCTION_MANIFEST.json')
+          files['docs/BASE_PERF03_PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md'] = files.pop('PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md')
+          files['PERF02A.patch'] = Path('PERF02A.patch').read_bytes()
+          files['PERF02A_TEST_MANIFEST.json'] = (json.dumps({
+              'status': 'TEST_ONLY_NOT_PRODUCTION',
+              'base_run': 46243021766,
+              'base_commit': 'e18d9ea309d87b00b5d07c4035861a6b57d4e1da',
+              'test_run': os.environ['GITHUB_RUN_ID'],
+              'test_commit': os.environ['GITHUB_SHA'],
+              'changed_source_files': sorted(changed),
+              'changed_runtime_files': [name],
+              'renderer_sha256': digest(renderer),
+              'patch_sha256': digest(files['PERF02A.patch']),
+              'unchanged_runtime_sha256': {n: digest(d) for n, d in runtime.items() if n != name},
+          }, indent=2) + '\n').encode()
+          files['PERF02A_README_RU.md'] = (
+              '# DarkWolf PERF-02A — экспериментальный тест, не Production\n\n'
+              'Основа: PERF-03 Clean Production Run 46243021766. Сохранены PERF-01, PERF-04A, PERF-03. '
+              'Только Rend2 DLL заменена. r_flareReadbackMode 1 — PBO batch текущего вида, '
+              'нулевое ожидание fence и единственное чтение результата. Если результат не готов, '
+              'GetBufferSubData может ждать GPU. Никаких данных прошлых кадров, никаких изменений '
+              'правил глубины, fade, цвета, шейдеров или света. При отказе API — исходный алгоритм.\n\n'
+              'Для A/B установите r_flareReadbackMode 0 (исходный алгоритм) и 1 (тест), '
+              'r_finish 0, остальные настройки одинаковы. При ухудшении верните 0 или исходную DLL. '
+              'Проверьте световые короны при движении, двери, зеркала, переходы карт и vid_restart, '
+              'а также все принятые эффекты. Производительность пока не подтверждена. '
+              'Консоль при завершении регистрации выводит число batch/ready/wait/fallback.\n'
+          ).encode()
+          files['SHA256SUMS.txt'] = checksum_index({n: data for n, data in files.items() if n != 'SHA256SUMS.txt'})
+          out = Path('dist/DarkWolf_Rend2_PERF02A_Flare_Readback_Test_Win64.zip')
+          out.parent.mkdir()
+          write_zip(out, files, root=out.stem)
+          out.with_suffix('.zip.sha256').write_text(f'{digest(out.read_bytes())}  {out.name}\n')
+          print('PASS: three flare source files, one changed runtime DLL, 29 unchanged runtime files and unchanged embedded volumetric shaders')
+          PY
+          (cd dist && sha256sum -c *.zip.sha256)
+
+      - name: Upload verified test ZIP and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_PERF02A_Flare_Readback_Test_Win64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload compiler log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_PERF02A_Flare_Readback_Build_Log
+          path: logs/win64.log
+          if-no-files-found: ignore
+
+  release:
+    needs: build
+    if: github.repository == 'jaha2002-stack/iortcw-rend2-build' && github.ref == 'refs/heads/fix/dw-perf02a-flare-readback-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-perf02a-flare-readback-test-20261130
+    steps:
+      - name: Verify assets and publish a separate test release
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name DarkWolf_Rend2_PERF02A_Flare_Readback_Test_Win64 --dir dist
+          cd dist
+          sha256sum -c *.zip.sha256
+          api="repos/$GITHUB_REPOSITORY/releases"
+          release_id="$(gh api "$api?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) | .id')"
+          if [[ -z "$release_id" ]]; then
+            release_id="$(gh api --method POST "$api" \
+              -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" -F draft=true -F prerelease=true \
+              -f name='DarkWolf Rend2 — PERF-02A Flare Readback Test (Win64)' \
+              -f body='Experimental PERF-02A from accepted PERF-03. Same-view PBO depth batch, zero-time fence poll and synchronous fallback; no previous-frame depth or changed fade, lighting, shaders or config. r_flareReadbackMode 0/1 A/B. May still wait for GPU. Owner acceptance pending.' \
+              --jq .id)"
+          fi
+          release="$api/$release_id"
+          gh api "$release" | jq -e --arg tag "$TAG" --arg commit "$GITHUB_SHA" '
+            .tag_name == $tag and .target_commitish == $commit and .draft'
+          for file in *; do
+            expected="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            actual="$(gh api "$release" | jq -r --arg name "$file" '.assets[] | select(.name == $name) | .digest')"
+            if [[ -z "$actual" ]]; then
+              for attempt in 1 2 3; do
+                if gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY"; then
+                  break
+                fi
+                sleep 3
+              done
+            fi
+            gh api "$release" | jq -e --arg name "$file" --arg checksum "$expected" '
+              any(.assets[]; .name == $name and .state == "uploaded" and .digest == $checksum)'
+          done
+          gh api --method PATCH "$release" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
