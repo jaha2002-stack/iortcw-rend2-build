@@ -1,0 +1,64 @@
+name: DarkWolf Water V1 Retail Material Audit
+on:
+  push:
+    branches: [feature/dw-enhanced-water-visual-v1]
+    paths: ['.github/workflows/DW_WATER_V1_RETAIL_AUDIT.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Verify baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/46628727827" | jq -e '.conclusion=="success" and .head_sha=="6623a647b9bbdca2fb0efbf5b14529aa30f16098"'
+      - name: Read protected retail materials
+        env:
+          GH_TOKEN: ${{ secrets.DARKWOLF_RTCW_ASSET_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          mkdir -p retail/parts retail/unpacked evidence
+          gh release download rtcw-retail-v1 --repo jaha2002-stack/DarkWolfRTCW-TestAssets --dir retail/parts --pattern 'rtcw-assets.*'
+          (cd retail/parts && cat rtcw-assets.zip.part001 rtcw-assets.zip.part002 > ../rtcw-assets.zip)
+          echo "$(awk 'NF{print $1;exit}' retail/parts/rtcw-assets.sha256)  retail/rtcw-assets.zip" | sha256sum -c
+          unzip -q retail/rtcw-assets.zip -d retail/unpacked || test "$?" = 1
+          python3 - <<'PY'
+          import pathlib,zipfile,re,json,hashlib
+          root=next(pathlib.Path('retail/unpacked').rglob('pak0.pk3')).parent
+          names={'textures/liquids/'+n for n in ('lake_m01','river_m01','water_dam','water_calm2')}
+          token=re.compile(r'//[^\r\n]*|/\*[\s\S]*?\*/|"(?:[^"\\]|\\.)*"|[{}]|[^\s{}"]+')
+          rows=[]
+          for p in sorted(root.glob('*.pk3')):
+              with zipfile.ZipFile(p) as z:
+                  for n in z.namelist():
+                      if not n.lower().startswith('scripts/') or not n.lower().endswith(('.shader','.mtr')):continue
+                      raw=z.read(n); s=raw.decode('latin1')
+                      toks=[m for m in token.finditer(s) if not m[0].startswith(('//','/*'))]
+                      depth=0
+                      for i,t in enumerate(toks):
+                          v=t[0]
+                          if depth==0 and v.lower() in names and i+1<len(toks) and toks[i+1][0]=='{':
+                              d=0
+                              for end in toks[i+1:]:
+                                  if end[0]=='{':d+=1
+                                  elif end[0]=='}':
+                                      d-=1
+                                      if d==0:break
+                              rows.append({'pak':p.name,'path':n,'file_sha256':hashlib.sha256(raw).hexdigest(),'name':v,'definition':s[t.start():end.end()]})
+                          if v=='{':depth+=1
+                          elif v=='}':depth-=1
+          assert names=={x['name'].lower() for x in rows},rows
+          pathlib.Path('evidence/water-definitions.json').write_text(json.dumps(rows,indent=2))
+          print('Found',len(rows),'definitions in original assets; only selected material definitions in evidence.')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Water_V1_Retail_Material_Audit
+          path: evidence/water-definitions.json
+          if-no-files-found: error
+          retention-days: 7
