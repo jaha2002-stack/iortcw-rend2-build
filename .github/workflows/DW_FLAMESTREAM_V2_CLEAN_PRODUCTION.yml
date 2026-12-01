@@ -1,0 +1,169 @@
+name: DarkWolf Flamestream V2 Clean Production
+on:
+  push:
+    branches: [release/dw-flamestream-v2-clean-production-20261201]
+    paths: ['.github/workflows/DW_FLAMESTREAM_V2_CLEAN_PRODUCTION.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: darkwolf-flamestream-v2-clean-production-20261201
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify accepted V2 release against successful CI artifact
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          gh api "$api/actions/runs/46605884669" | jq -e '.status=="completed" and .conclusion=="success" and .head_sha=="c2478f6751eed436afbf30f7b0d6e4f8745998f2"'
+          gh api "$api/actions/runs/46605884669/artifacts" | jq -e 'any(.artifacts[]; .id==15465229434 and .digest=="sha256:fab8a879233f0994fd55c20eaf81d147db33c98e9be71ade40ba9826793d7006" and (.expired|not))'
+          mkdir accepted artifact incoming source
+          gh release download dw-flamestream-smooth-fade-v2-test-20261201 -R "$GITHUB_REPOSITORY" -D accepted
+          gh run download 46605884669 -R "$GITHUB_REPOSITORY" -n DarkWolf_Rend2_Flamestream_Smooth_Fade_V2_Test -D artifact
+          diff -qr accepted artifact
+          (cd accepted && sha256sum -c SHA256SUMS.txt)
+          cat <<'SUMS' | sha256sum -c
+          7cf042ff8f4520937763e09ea8734e86e38bcde8cfe820a65820902db7427e27  accepted/DarkWolf_Rend2_Flamestream_Smooth_Fade_V2_Test_Win64.zip
+          d626aafb687fac515c26a3f5d2a079de80049e6bb0d26c1638e6e299cb3894af  accepted/DarkWolf_Rend2_Flamestream_Smooth_Fade_V2_Exact_Source.tar.gz
+          11cd2caf66a0e473afad86c7075e5732168df4c934ca2a9a2387dfee9c70ad3d  accepted/FLAMESTREAM_FADE_TEST_MANIFEST.json
+          SUMS
+          curl -fLsS --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/darkwolf-entity-fire-fade-v3-clean-production-20261201/DarkWolf_Rend2_Entity_Fire_Fade_V3_Clean_Production_Win64.zip" -o incoming/base.zip
+          curl -fLsS --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/dw-flamestream-smooth-fade-test-20261201/DarkWolf_Rend2_Flamestream_Smooth_Fade_Test_Win64.zip" -o incoming/v1.zip
+          cat <<'SUMS' | sha256sum -c
+          82b6a0bb2c88c7500a17e13773948ba683d313f4dba0bc37a4f3dfa667d0564d  incoming/base.zip
+          6e9fc51a696bf2fc1fa1341138056b6ba1526a7e70ef447af45e049ebd7d7b2b  incoming/v1.zip
+          SUMS
+          tar xzf accepted/DarkWolf_Rend2_Flamestream_Smooth_Fade_V2_Exact_Source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+      - name: Promote accepted runtime without rebuilding
+        run: |
+          cat > promote.py <<'PY'
+          import os,json,sys,shutil
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          sys.path.insert(0,'integration/localvol-production')
+          from prepare import digest,unpack,checksum_index,inspect_configs,inspect_binaries,write_zip,RUNTIME_SUFFIXES,VOLUMETRIC_SHADERS
+          test_path=Path('accepted/DarkWolf_Rend2_Flamestream_Smooth_Fade_V2_Test_Win64.zip')
+          source_path=Path('accepted/DarkWolf_Rend2_Flamestream_Smooth_Fade_V2_Exact_Source.tar.gz')
+          test=unpack(test_path)
+          base=unpack(Path('incoming/base.zip'))
+          v1zip=unpack(Path('incoming/v1.zip'))
+          for files in (test,base,v1zip):
+              assert files['SHA256SUMS.txt']==checksum_index({n:d for n,d in files.items() if n!='SHA256SUMS.txt'})
+          m=json.loads(test['FLAMESTREAM_FADE_TEST_MANIFEST.json'])
+          b=json.loads(base['PRODUCTION_MANIFEST.json'])
+          v1=json.loads(v1zip['FLAMESTREAM_FADE_TEST_MANIFEST.json'])
+          assert m['status']=='FLAMESTREAM_SMOOTH_FADE_V2_TEST' and m['build_run']==46605884669
+          assert m['build_commit']=='c2478f6751eed436afbf30f7b0d6e4f8745998f2' and m['base_run']==46601094870
+          assert m['unit_tests']=='PASS' and m['prior_test_run']==46602817902
+          assert m['fade_window']=='min(600ms, 80% of actual chunk lifetime)'
+          assert m['changed_source_paths']==['SP/code/cgame/dw_flamestream_fade.h']
+          assert test['FLAMESTREAM_FADE_TEST_MANIFEST.json']==Path('accepted/FLAMESTREAM_FADE_TEST_MANIFEST.json').read_bytes()
+          assert b['promotion_run']==46601094870 and b['promoted_optimization']=='PERF-02B.1'
+          assert v1['build_run']==46602817902 and m['prior_test_commit']==v1['build_commit']
+          assert m['prior_test_zip_sha256']==digest(Path('incoming/v1.zip').read_bytes())
+          assert m['base_zip_sha256']==digest(Path('incoming/base.zip').read_bytes())
+          runtime={n:d for n,d in test.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}
+          original={n:d for n,d in base.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}
+          v1runtime={n:d for n,d in v1zip.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}
+          assert len(runtime)==30 and runtime.keys()==original.keys()==v1runtime.keys()
+          hashes={n:digest(d) for n,d in runtime.items()}
+          assert hashes=={**m['unchanged_runtime_sha256'],**m['changed_runtime_sha256']}
+          assert {n for n in runtime if runtime[n]!=original[n]}=={'Main/cgame_sp_x64.dll','renderer_sp_rend2_x64.dll'}
+          assert b['runtime_files_sha256']=={n:digest(d) for n,d in original.items()}
+          assert {n:digest(d) for n,d in v1runtime.items()}=={**v1['unchanged_runtime_sha256'],**v1['changed_runtime_sha256']}
+          assert {n for n in runtime if runtime[n]!=v1runtime[n]}=={'Main/cgame_sp_x64.dll'}
+          assert m['changed_runtime_files']==['Main/cgame_sp_x64.dll']
+          assert test['docs/ENTITY_FIRE_V3_BASE_PRODUCTION_MANIFEST.json']==base['PRODUCTION_MANIFEST.json']
+          assert test['docs/FLAMESTREAM_FADE_V1_TEST_MANIFEST.json']==v1zip['FLAMESTREAM_FADE_TEST_MANIFEST.json']
+          inspect_configs(runtime)
+          with TemporaryDirectory() as tmp:
+              audit=inspect_binaries(Path(tmp),runtime,{'architecture_and_imports':m['binary_and_import_audit']})
+          src=Path('source')
+          index=(src/'SOURCE_SHA256SUMS.txt').read_bytes()
+          assert digest(index)==m['source_index_sha256'] and digest(source_path.read_bytes())==m['source_archive_sha256']
+          sources={p.relative_to(src).as_posix():p.read_bytes() for p in (src/'SP').rglob('*') if p.is_file()}
+          assert index==checksum_index(sources)
+          header=sources['SP/code/cgame/dw_flamestream_fade.h']
+          assert b'window=life*0.8;' in header and b'if(window>600.0) window=600.0;' in header
+          assert b'DW_FlameStreamFade' in sources['SP/code/cgame/cg_flamethrower.c']
+          assert b'DW_IsOrangeFlameSprite' in sources['SP/code/rend2/tr_shader.c']
+          assert b'* sqrtf(fireFade)' in sources['SP/code/cgame/cg_ents.c']
+          assert b'DW_BODY_FIRE_OVERLAY_V2' in sources['SP/code/rend2/tr_backend.c']
+          assert b'DW_BODY_FIRE_OVERLAY_V2' in sources['SP/code/cgame/cg_players.c']
+          assert 'SP/code/rend2/tr_gpu_flare_batch.inc' in sources
+          renderer=runtime['renderer_sp_rend2_x64.dll']
+          assert b'r_flareGpuVisibility' in renderer and b'flare_batch_dispatches' in renderer
+          shaders={}
+          for shader in VOLUMETRIC_SHADERS:
+              n=f'SP/code/rend2/glsl/{shader}.glsl'
+              d=sources[n]
+              assert b''.join(l.rstrip()+b'\n' for l in d.splitlines()) in renderer
+              shaders[n]=digest(d)
+          assert shaders==b['embedded_shader_source_sha256']
+          out=Path('dist');out.mkdir()
+          source_name=source_path.name
+          shutil.copyfile(source_path,out/source_name)
+          report="""# DarkWolf Rend2 — Flamestream Smooth Fade V2 Clean Production
+          
+          Владелец проекта подтвердил, что результат V2 Run 46605884669 лучше V1, и поручил перевести его в Clean Production и закрыть доработку. Promotion выполняется без повторной компиляции. Все 30 runtime-файлов и точный архив исходников побайтно идентичны принятой V2.
+          
+          Включены Flamestream Smooth Fade V1–V2: плавное затухание оранжевой струи и динамического света по Smoothstep, постепенное снижение радиуса и яркости источника, визуальный интервал min(600 мс, 80% существующего времени жизни частицы). Время жизни, эмиссия, урон, синий запальный огонь не изменяются. Относительно V1 изменён только клиентский DLL; относительно предыдущего Clean Production — клиентский DLL и рендерер. Все предыдущие исправления Entity Fire Smooth Fade V3 и PERF-01, PERF-04A, PERF-03, PERF-02B/02B.1 сохранены.
+          
+          Штатные BAT и настройки идентичны принятой сборке: GPU Flares режим 2 через BAT, прямой EXE без параметров — режим 0. Диагностические инструменты не добавлены, встроенный код диагностики сохранён. Предыдущий Clean Production Run 46601094870 и Flamestream V1 Run 46602817902 сохранены для отката. Отдельное повторное тестирование остальных эффектов и общего FPS не заявляется. Исходные игровые ресурсы предоставляет пользователь.
+          """
+          manifest={'status':'CLEAN PRODUCTION — OWNER ACCEPTED',
+          'promotion_run':int(os.environ['GITHUB_RUN_ID']),'promotion_commit':os.environ['GITHUB_SHA'],
+          'tested_build_run':46605884669,'tested_build_commit':m['build_commit'],'tested_zip_sha256':digest(test_path.read_bytes()),
+          'previous_production_run':46601094870,'previous_production_tag':'darkwolf-entity-fire-fade-v3-clean-production-20261201',
+          'rollback_test_run':46602817902,'rollback_test_tag':'dw-flamestream-smooth-fade-test-20261201',
+          'accepted_optimizations':b['accepted_optimizations'],'promoted_optimization':b['promoted_optimization'],
+          'previous_visual_fix':b['promoted_visual_fix'],'promoted_visual_fix':'Flamestream Smooth Fade V2 (cumulative V1–V2)','fade_window':m['fade_window'],
+          'approval':{'owner_visual_acceptance':'PASS — V2 preferred over V1, owner instructed promotion and closure','owner_directed_release':True,'additional_manual_tests_required':False,'other_effects_and_overall_fps_retested':False},
+          'previous_approval':b['approval'],'runtime_recompiled':False,'runtime_files_byte_identical_to_v2':True,
+          'diagnostic_tools_included':False,'diagnostic_code_retained_in_renderer':True,'diagnostic_environment_cleared_by_launchers':True,
+          'launcher_mode':b['launcher_mode'],'direct_exe_default_mode':b['direct_exe_default_mode'],
+          'runtime_files_sha256':hashes,'binary_and_import_audit':audit,'embedded_shader_source_sha256':shaders,
+          'source_index_sha256':digest(index),'exact_renderer_source_sha256':digest(source_path.read_bytes()),'exact_renderer_source_asset':source_name}
+          clean={n:d for n,d in test.items() if n not in {'SHA256SUMS.txt','FLAMESTREAM_FADE_TEST_MANIFEST.json','README_RU.md','CHANGELOG_RU.md'}}
+          clean['docs/FLAMESTREAM_FADE_V2_TEST_MANIFEST.json']=test['FLAMESTREAM_FADE_TEST_MANIFEST.json']
+          clean['README_RU.md']=report.encode()
+          clean['CHANGELOG_RU.md']=(report+'\n'+test['CHANGELOG_RU.md'].decode()).encode()
+          clean['PRODUCTION_MANIFEST.json']=(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n').encode()
+          clean['PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md']=report.encode()
+          assert {n:d for n,d in clean.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}==runtime
+          assert not {'ioWolfSP_Diagnostics.x64.exe','RUN_DARKWOLF_PERF.bat','DarkWolf_Performance.ps1'}&clean.keys()
+          clean['SHA256SUMS.txt']=checksum_index(clean)
+          name='DarkWolf_Rend2_Flamestream_Smooth_Fade_V2_Clean_Production_Win64'
+          write_zip(out/(name+'.zip'),clean,root=name)
+          assert unpack(out/(name+'.zip'))==clean
+          (out/'PRODUCTION_MANIFEST.json').write_bytes(clean['PRODUCTION_MANIFEST.json'])
+          (out/'PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md').write_bytes(report.encode())
+          (out/'SHA256SUMS.txt').write_bytes(checksum_index({p.name:p.read_bytes() for p in out.iterdir()}))
+          print('PASS: all 30 accepted V2 runtime files and source archive byte-identical; no rebuild; previous production and V1 preserved.')
+          PY
+          python3 -B promote.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Flamestream_Smooth_Fade_V2_Clean_Production
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+      - name: Publish verified Clean Production
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title 'DarkWolf Rend2 — Flamestream Smooth Fade V2 Clean Production (Win64)' --notes 'Owner accepted V2 Run 46605884669 over V1 and requested closure. Exact promotion without recompiling: all 30 runtime files and exact source archive retained byte for byte. Includes Flamestream fade up to 600 ms, Entity Fire V3 and PERF-02B.1. Previous production and V1 retained for rollback. No broader FPS or visual revalidation claimed.' dist/*
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name==$tag) | .id')"
+          test -n "$id"
+          api="repos/$GITHUB_REPOSITORY/releases/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha and (.assets|length)==5'
+          for f in dist/*; do
+            expected="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            gh api "$api" | jq -e --arg n "$(basename "$f")" --arg d "$expected" 'any(.assets[]; .name==$n and .digest==$d and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=false -f make_latest=true --jq .html_url
