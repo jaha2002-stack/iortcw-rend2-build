@@ -280,3 +280,178 @@ edit('code/rend2/tr_shade.c','static unsigned int RB_CalcShaderVertexAttribs( sh
 edit('code/rend2/tr_shade.c','unsigned int vertexAttribs = input->shader->vertexAttribs;','unsigned int vertexAttribs = input->shader->vertexAttribs;\n\tif (DW_WaterProfile(input)) vertexAttribs |= ATTR_POSITION | ATTR_NORMAL | ATTR_TEXCOORD;')
 edit('code/rend2/tr_shade.c','\tComputeDeformValues(&deformGen, deformParams);\n\n\tfor ( stage = 0; stage < MAX_SHADER_STAGES; stage++ )','\tComputeDeformValues(&deformGen, deformParams);\n\tif (DW_DrawWater(input,deformGen,deformParams)) return;\n\n\tfor ( stage = 0; stage < MAX_SHADER_STAGES; stage++ )')
 print('Water V2 source patch applied; generic shaders unchanged.')
+
+
+# V2.2: preserve original material sorting; support safe opaque water and
+# semantic world-water classification, with exact V2.1 Forest style retained.
+edit('code/rend2/tr_local.h','image_t *dwWaterNormal[2];','image_t *dwWaterNormal[2];\n\timage_t *dwWaterNatural[2];')
+edit('code/rend2/tr_local.h','extern cvar_t *r_dwWaterMode;','extern cvar_t *r_dwWaterMode;\nextern cvar_t *r_dwWaterStyle;\nextern cvar_t *r_dwWaterUniversal;')
+edit('code/rend2/tr_init.c','cvar_t *r_dwWaterMode;','cvar_t *r_dwWaterMode;\ncvar_t *r_dwWaterStyle;\ncvar_t *r_dwWaterUniversal;')
+edit('code/rend2/tr_init.c','ri.Cvar_CheckRange(r_dwWaterMode, 0, 3, qtrue);','''ri.Cvar_CheckRange(r_dwWaterMode, 0, 3, qtrue);
+    r_dwWaterStyle = ri.Cvar_Get("r_dwWaterStyle", "1", CVAR_ARCHIVE);
+    ri.Cvar_CheckRange(r_dwWaterStyle, 0, 1, qtrue);
+    r_dwWaterUniversal = ri.Cvar_Get("r_dwWaterUniversal", "1", CVAR_ARCHIVE);
+    ri.Cvar_CheckRange(r_dwWaterUniversal, 0, 1, qtrue);''')
+edit('code/rend2/tr_glsl.c','    ri.Printf(PRINT_ALL, "DW Water V2.1 READY:', '''    /* Periodic, multi-directional slopes; no frame-time generation.
+       Integer spatial frequencies make both maps seamless. Separate phases
+       and frequency permutations break the dominant V2.1 stripe pattern. */
+    for (k = 0; k < 2; k++)
+    {
+        static const int modes[16][2] = {
+            {2,1},{1,-3},{3,2},{-4,1},{2,-5},{5,3},{-3,4},{4,-6},
+            {7,2},{-5,5},{1,7},{6,-3},{-8,2},{3,8},{7,-6},{-4,9}
+        };
+        int j;
+        for (y = 0; y < 64; y++) for (x = 0; x < 64; x++)
+        {
+            float u = x*(2.0f*M_PI/64.0f), v = y*(2.0f*M_PI/64.0f);
+            float sx=0.0f, sy=0.0f;
+            int i=(y*64+x)*4;
+            for (j=0;j<16;j++) {
+                int m=(j+5*k)%16;
+                float fx=modes[m][0], fy=modes[m][1];
+                float len=sqrt(fx*fx+fy*fy);
+                float phase=(j+1)*(j+3)*0.731f+k*1.917f;
+                float amp=(j<6?0.17f:0.085f);
+                float c=cos(fx*u+fy*v+phase)*amp;
+                sx+=c*fx/len; sy+=c*fy/len;
+            }
+            pixels[i]=(byte)(127.5f+127.5f*Com_Clamp(-0.98f,0.98f,sx));
+            pixels[i+1]=(byte)(127.5f+127.5f*Com_Clamp(-0.98f,0.98f,sy));
+            pixels[i+2]=255; pixels[i+3]=255;
+        }
+        tr.dwWaterNatural[k]=R_CreateImage(k?"*dwWaterNaturalB":"*dwWaterNaturalA",
+            pixels,64,64,IMGTYPE_COLORALPHA,
+            IMGFLAG_MIPMAP | IMGFLAG_NO_COMPRESSION | IMGFLAG_NOLIGHTSCALE | IMGFLAG_PBRDATA,GL_RGBA8);
+    }
+    ri.Printf(PRINT_ALL, "DW Water V2.2 READY:''')
+# Use an existing renderer uniform slot rather than changing global uniform enum.
+edit('code/rend2/glsl/dwwater_fp.glsl','uniform vec4 u_BaseColor;','uniform vec4 u_Color; // x = natural style, y = opaque path\nuniform vec4 u_BaseColor;')
+edit('code/rend2/glsl/dwwater_fp.glsl','    vec2 b = texture2D(u_DeluxeMap,p*1.71+vec2(-flow.y,flow.x)*u_Time*0.71).rg*2.0-1.0;','''    vec2 p2=p*1.71;
+    if (u_Color.x>0.5) p2=mat2(0.8660254,0.5,-0.5,0.8660254)*p2;
+    vec2 b = texture2D(u_DeluxeMap,p2+vec2(-flow.y,flow.x)*u_Time*0.71).rg*2.0-1.0;''')
+edit('code/rend2/glsl/dwwater_fp.glsl','    // Bounded GGX/Smith/Schlick','''    if (u_Color.x>0.5) env=mix(env,vec3(dot(env,vec3(0.2126,0.7152,0.0722))),0.10);
+    // Bounded GGX/Smith/Schlick''')
+edit('code/rend2/glsl/dwwater_fp.glsl','    float alpha=clamp(f+absorb,0.0,1.0);','''    float alpha=clamp(f+absorb,0.0,1.0);
+    // Opaque authored water already occupies scene depth. No transmission
+    // or scene readback is possible here. Keep alpha one and use body color.
+    if (u_Color.y>0.5) { absorb=1.0-f; alpha=1.0; }''')
+edit('code/rend2/glsl/dwwater_fp.glsl','    float visibility=1.0-clamp(fog,0.0,1.0);','''    float visibility=1.0-clamp(fog,0.0,1.0);
+    // Original opaque Wolf fog is applied after the material, not twice.
+    if (u_Color.y>0.5) visibility=1.0;''')
+# Separate semantic policy for native unit tests. No dependency on global state.
+add('code/rend2/tr_dw_water_policy.inc','''
+/* Exact authored water names + conservative semantic fallback. No map names. */
+static int DW_WaterMaterial(const shader_t *s, qboolean universal)
+{
+    if (!s || s->defaultShader || s->isSky || s->isPortal || s->polygonOffset ||
+        (s->surfaceFlags & (SURF_SKY|SURF_NODRAW)) ||
+        (s->contentFlags & (CONTENTS_LAVA|CONTENTS_SLIME|CONTENTS_FOG))) return 0;
+    if (!Q_stricmp(s->name,"textures/liquids/lake_m01")) return 1;
+    if (!Q_stricmp(s->name,"textures/liquids/river_m01")) return 2;
+    if (!Q_stricmp(s->name,"textures/liquids/water_dam")) return 3;
+    if (universal && (!Q_stricmp(s->name,"textures/liquids/water_calm2") ||
+        (s->contentFlags & CONTENTS_WATER))) return 4;
+    return 0;
+}
+static qboolean DW_WaterSortSafe(float sort, unsigned int bits, int numDeforms)
+{
+    if (bits & (GLS_ATEST_BITS|GLS_DEPTHTEST_DISABLE|GLS_DEPTHFUNC_GREATER)) return qfalse;
+    if (sort==SS_OPAQUE)
+        return !numDeforms && (bits & GLS_DEPTHMASK_TRUE) &&
+            !(bits & (GLS_SRCBLEND_BITS|GLS_DSTBLEND_BITS));
+    return sort>=SS_BLEND0 && sort<=SS_BLEND6 && !(bits & GLS_DEPTHMASK_TRUE);
+}
+'''.lstrip())
+path='code/rend2/tr_dw_water.inc'
+f=(root/path).read_text()
+begin=f.index('static int DW_WaterProfile(')
+end=f.index('static qboolean DW_DrawWater(',begin)
+f=f[:begin]+'''#include "tr_dw_water_policy.inc"
+static int DW_WaterProfile(shaderCommands_t *input)
+{
+    int p;
+    if (!r_dwWaterMode || !r_dwWaterMode->integer || !tr.dwWaterShader[0].program ||
+        !tr.dwWaterNormal[0] || !tr.dwWaterNormal[1] || !input->shader ||
+        backEnd.currentEntity != &tr.worldEntity || backEnd.projection2D ||
+        backEnd.depthFill || backEnd.ssgiEntityDepthFill || r_materialDebug->integer ||
+        r_lightmap->integer || glState.vertexAnimation || glState.boneAnimation ||
+        (backEnd.viewParms.flags & (VPF_DEPTHSHADOW | VPF_SHADOWMAP | VPF_NOCUBEMAPS)) ||
+        (tr.renderCubeFbo && glState.currentFBO == tr.renderCubeFbo) ||
+        backEnd.viewParms.isMirror || (backEnd.refdef.rdflags & RDF_DRAWINGSKY) ||
+        !input->xstages[0]) return 0;
+    p=DW_WaterMaterial(input->shader,r_dwWaterUniversal && r_dwWaterUniversal->integer);
+    if (!p) return 0;
+    /* Preserve V2.1 Forest translucent behavior exactly; require conservative
+       state validation for opaque and newly discovered materials. */
+    if ((p==1 || p==2) && input->shader->sort>SS_OPAQUE) return p;
+    if (!DW_WaterSortSafe(input->shader->sort,input->xstages[0]->stateBits,input->shader->numDeforms)) {
+        if (r_dwWaterMode->integer==3) {
+            static unsigned char rejected[MAX_SHADERS];
+            int i=input->shader->index;
+            if (i>=0 && i<MAX_SHADERS && !rejected[i]) {
+                rejected[i]=1;
+                ri.Printf(PRINT_ALL,"DW Water V2.2 SKIP material=%s sort=%.1f state=0x%x deforms=%d\\n",
+                    input->shader->name,input->shader->sort,input->xstages[0]->stateBits,input->shader->numDeforms);
+            }
+        }
+        return 0;
+    }
+    return p;
+}
+'''+f[end:]
+def replace_one(s,a,b):
+    assert s.count(a)==1,a
+    return s.replace(a,b,1)
+f=replace_one(f,'    shaderProgram_t *sp;','''    shaderProgram_t *sp;
+    qboolean opaque,natural;
+    vec4_t options={0,0,0,0};''')
+f=replace_one(f,'    if (p==1) {','''    opaque=input->shader->sort==SS_OPAQUE;
+    natural=r_dwWaterStyle && r_dwWaterStyle->integer && tr.dwWaterNatural[0] && tr.dwWaterNatural[1];
+    options[0]=natural?1.0f:0.0f;
+    options[1]=opaque?1.0f:0.0f;
+    if (p==1) {''')
+f=replace_one(f,'    } else {\n        VectorSet4(tint,0.035f','    } else if (p==3) {\n        VectorSet4(tint,0.035f')
+f=replace_one(f,'    if (r_dwWaterMode->integer==3) tint[3]=-1.0f;','''    else {
+        VectorSet4(tint,0.045f,0.105f,0.105f,0.32f);
+        VectorSet4(wave,0.0045f,0.025f,0.011f,0.40f);
+        VectorSet4(spec,0.27f,0.75f,0.60f,2.0f);
+    }
+    if (natural) {
+        if (p==1 || p==2) {
+            tint[2]*=0.92f;
+            wave[3]*=0.95f;
+            spec[0]+=0.025f;
+            spec[2]*=0.90f;
+        }
+    }
+    if (opaque) {
+        /* Deep, colored body; no screen-space transmission in opaque path. */
+        if (p==3) VectorSet4(tint,0.065f,0.125f,0.145f,1.0f);
+        else tint[3]=1.0f;
+    }
+    if (r_dwWaterMode->integer==3) tint[3]=-1.0f;''')
+f=replace_one(f,'    GLSL_SetUniformFloat5(sp,UNIFORM_DEFORMPARAMS,deformParams);','''    if (deformGen==DGEN_NONE) {
+        const vec5_t zero={0,0,0,0,0};
+        GLSL_SetUniformFloat5(sp,UNIFORM_DEFORMPARAMS,zero);
+    } else GLSL_SetUniformFloat5(sp,UNIFORM_DEFORMPARAMS,deformParams);
+    GLSL_SetUniformVec4(sp,UNIFORM_COLOR,options);''')
+f=replace_one(f,'''    GL_BindToTMU(tr.dwWaterNormal[0],TB_NORMALMAP);
+    GL_BindToTMU(tr.dwWaterNormal[1],TB_DELUXEMAP);
+    GL_State(GLS_SRCBLEND_ONE|GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA);''','''    GL_BindToTMU(natural?tr.dwWaterNatural[0]:tr.dwWaterNormal[0],TB_NORMALMAP);
+    GL_BindToTMU(natural?tr.dwWaterNatural[1]:tr.dwWaterNormal[1],TB_DELUXEMAP);
+    if (opaque) GL_State(input->xstages[0]->stateBits);
+    else GL_State(GLS_SRCBLEND_ONE|GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA);''')
+f=replace_one(f,'static unsigned int seen[3];','static unsigned int seen[MAX_SHADERS];')
+f=replace_one(f,'unsigned int bit=1u << (r_dwWaterMode->integer*2+(cube?1:0));','unsigned int bit=1u << (r_dwWaterMode->integer*4+(natural?2:0)+(cube?1:0));\n        int i=input->shader->index;')
+f=replace_one(f,'''        if (!(seen[p-1]&bit)) {
+            seen[p-1]|=bit;
+            ri.Printf(PRINT_ALL,"DW Water V2.1 DRAW map=%s material=%s mode=%d cubemap=%d indexes=%d\\n",
+                current,input->shader->name,r_dwWaterMode->integer,cube?input->cubemapIndex:0,input->numIndexes);
+        }''','''        if (i>=0 && i<MAX_SHADERS && !(seen[i]&bit)) {
+            seen[i]|=bit;
+            ri.Printf(PRINT_ALL,"DW Water V2.2 DRAW map=%s material=%s mode=%d profile=%d sort=%.1f opaque=%d natural=%d cubemap=%d indexes=%d\\n",
+                current,input->shader->name,r_dwWaterMode->integer,p,input->shader->sort,opaque,natural,cube?input->cubemapIndex:0,input->numIndexes);
+        }''')
+(root/path).write_text(f,encoding='ascii')
+print('Water V2.2: semantic classification, safe opaque path, natural style with V2.1 fallback.')
