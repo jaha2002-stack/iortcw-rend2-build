@@ -1,0 +1,104 @@
+name: DarkWolf Water V2.2 Campaign Material Audit
+on:
+  push:
+    branches: [audit/dw-water-v2-2-campaign]
+    paths: ['.github/workflows/DW_WATER_V2_2_CAMPAIGN_AUDIT.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Verify protected base
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/actions/runs/46628727827" | jq -e '.conclusion=="success" and .head_sha=="6623a647b9bbdca2fb0efbf5b14529aa30f16098"'
+      - name: Audit original campaign BSP and material definitions
+        env:
+          GH_TOKEN: ${{ secrets.DARKWOLF_RTCW_ASSET_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          mkdir -p retail/parts retail/unpacked evidence
+          gh release download rtcw-retail-v1 --repo jaha2002-stack/DarkWolfRTCW-TestAssets --dir retail/parts --pattern 'rtcw-assets.*'
+          (cd retail/parts && cat rtcw-assets.zip.part001 rtcw-assets.zip.part002 > ../rtcw-assets.zip)
+          echo "$(awk 'NF{print $1;exit}' retail/parts/rtcw-assets.sha256)  retail/rtcw-assets.zip" | sha256sum -c
+          unzip -q retail/rtcw-assets.zip -d retail/unpacked || test "$?" = 1
+          python3 - <<'PY'
+          import pathlib,zipfile,re,json,struct,collections
+          root=next(pathlib.Path('retail/unpacked').rglob('pak0.pk3')).parent
+          # Retail SP pak override approximation. Do not claim installed .mtr overrides.
+          files={}
+          for p in sorted(root.glob('*.pk3'),key=lambda p:p.name.lower()):
+              if p.name.lower().startswith('mp_'):continue
+              with zipfile.ZipFile(p) as z:
+                  for n in z.namelist():
+                      k=n.lower()
+                      if (k.startswith('maps/') and k.endswith('.bsp')) or (k.startswith('scripts/') and k.endswith(('.shader','.mtr'))):
+                          files[k]=(p,n)
+          def read(k):
+              p,n=files[k]
+              with zipfile.ZipFile(p) as z:return z.read(n)
+          defs=collections.defaultdict(list)
+          tok=re.compile(r'//[^\r\n]*|/\*[\s\S]*?\*/|"(?:[^"\\]|\\.)*"|[{}]|[^\s{}"]+')
+          for key in sorted(k for k in files if k.endswith('.shader')):
+              eff=key[:-7]+'.mtr'
+              if eff not in files:eff=key
+              t=[m[0].lower() for m in tok.finditer(read(eff).decode('latin1')) if not m[0].startswith(('//','/*'))]
+              i=0
+              while i+1<len(t):
+                  name=t[i]
+                  if t[i+1]!='{':i+=1;continue
+                  i+=2;start=i;d=1
+                  while i<len(t) and d:
+                      if t[i]=='{':d+=1
+                      elif t[i]=='}':d-=1
+                      i+=1
+                  if d:break
+                  body=t[start:i-1]
+                  par={body[j+1] for j in range(len(body)-1) if body[j]=='surfaceparm'}
+                  defs[name].append({'path':eff,'water':'water' in par,'excluded':bool(par&{'lava','slime','fog','nodraw','sky'}),'explicit_sort':next((body[j+1] for j in range(len(body)-1) if body[j]=='sort'),None)})
+          known={'textures/liquids/'+x for x in ('lake_m01','river_m01','water_dam','water_calm2')}
+          rows=[];maps=[]
+          for key in sorted(k for k in files if k.endswith('.bsp')):
+              b=read(key)
+              assert b[:4]==b'IBSP' and struct.unpack_from('<i',b,4)[0]==47,key
+              def lump(i):
+                  o,n=struct.unpack_from('<ii',b,8+i*8)
+                  assert 0<=o<=len(b) and 0<=n<=len(b)-o
+                  return b[o:o+n]
+              sh=lump(1); surf=lump(13); models=lump(7)
+              assert len(sh)%72==0 and len(surf)%104==0 and len(models)%40==0,key
+              first,num=struct.unpack_from('<ii',models,24)
+              assert 0<=first<=first+num<=len(surf)//104
+              count=collections.Counter()
+              for i in range(first,first+num):
+                  idx,fog,typ=struct.unpack_from('<iii',surf,i*104)
+                  assert 0<=idx<len(sh)//72
+                  if typ not in (1,2,3):continue
+                  name,sf,cf=struct.unpack_from('<64sII',sh,idx*72)
+                  name=name.split(b'\0')[0].decode('latin1').lower()
+                  if sf&0x84 or cf&(8|16|64):continue
+                  dd=defs.get(name,[])
+                  if not(cf&32 or name in known or any(x['water'] for x in dd)):continue
+                  count[(name,sf,cf)]+=1
+              maps.append({'map':key,'candidate_surfaces':sum(count.values())})
+              for (name,sf,cf),n in count.items():
+                  dd=defs.get(name,[])
+                  eligible=name in known or bool(dd and all(x['water'] and not x['excluded'] for x in dd))
+                  rows.append({'map':key,'material':name,'surfaces':n,'bsp_water':bool(cf&32),'script_definitions':dd,'static_classifier_candidate':eligible})
+          assert any(r['map']=='maps/forest.bsp' for r in rows) and any(r['map']=='maps/dam.bsp' for r in rows),rows
+          report={'scope':'retail SP world model draw surfaces; no runtime sort or installed override verification','maps':maps,'water_materials':rows,'uncertain':[r for r in rows if not r['static_classifier_candidate']]}
+          pathlib.Path('evidence/campaign-water-audit.json').write_text(json.dumps(report,indent=2))
+          print('MAPS:',len(maps),'WATER MAPS:',sum(m['candidate_surfaces']>0 for m in maps))
+          for r in rows:
+              print(r['map'],r['material'],'surfaces=',r['surfaces'],'candidate=',r['static_classifier_candidate'])
+          print('UNCERTAIN:',len(report['uncertain']))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Water_V2_2_Campaign_Material_Audit
+          path: evidence/campaign-water-audit.json
+          if-no-files-found: error
+          retention-days: 30
