@@ -1,0 +1,372 @@
+name: DarkWolf Entity Fire Smooth Fade V2 Win64
+on:
+  push:
+    branches: [fix/dw-entity-fire-fade-20261201]
+    paths: ['.github/workflows/DW_ENTITY_FIRE_FADE_V2_WIN64.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-entity-fire-smooth-fade-v2-test-20261201
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify exact protected PERF-02B.1 baseline
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/46375622220" | jq -e '.conclusion=="success" and .head_sha=="e95b38d5d5596adb351d2ca70f8dad45dc53278b"'
+          mkdir incoming source
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/darkwolf-perf02b1-clean-production-20261130"
+          curl -fLsS --retry 3 "$base/DarkWolf_Rend2_PERF02B1_Clean_Production_Win64.zip" -o incoming/base.zip
+          curl -fLsS --retry 3 "$base/DarkWolf_Rend2_PERF02B1_Exact_Renderer_Source.tar.gz" -o incoming/source.tar.gz
+          cat <<'SUMS' | sha256sum -c
+          0a7eb0146a312831a8eb4f9f5dc148f73ea7e9233af33f4f4e9db1243c8386f8  incoming/base.zip
+          86c3fa69bf1612dfeedbd609bce2b7694c9b6553b9f554aeef34073011feeb5b  incoming/source.tar.gz
+          SUMS
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/46580597319" | jq -e '.conclusion=="success" and .head_sha=="ffd8b0b686571e6685b05b1ee89edfa7986c673a"'
+          curl -fLsS --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/dw-entity-fire-smooth-fade-test-20261201/DarkWolf_Rend2_Entity_Fire_Fade_Test_Win64.zip" -o incoming/v1.zip
+          echo 'e4a1fc12cee563648dd26a9a623727fb642f1f10e3541ce4599150ea34402902  incoming/v1.zip' | sha256sum -c
+      - name: Apply isolated visual fade patch and run automated curve tests
+        run: |
+          cat > dw_entity_fire_fade.h <<'DW_FILE'
+          #ifndef DW_ENTITY_FIRE_FADE_H
+          #define DW_ENTITY_FIRE_FADE_H
+          /* Visual only. Shared by client and game; no network layout or save changes. */
+          #define DW_FIRE_FADE_MS 2000
+          #define DW_IGNITION_FX_MARKER 0x44574646
+          static inline float DW_FireFadeOut(int now, int end)
+          {
+              double remaining=(double)end-(double)now;
+              float x;
+              if(remaining<=0.0) return 0.0f;
+              if(remaining>=DW_FIRE_FADE_MS) return 1.0f;
+              x=(float)(remaining/DW_FIRE_FADE_MS);
+              return x*x*(3.0f-2.0f*x);
+          }
+          static inline float DW_FireBodyAlpha(int now,int start,int end)
+          {
+              double elapsed=(double)now-(double)start;
+              float in,out;
+              if(elapsed<=0.0 || end<=now) return 0.0f;
+              in=elapsed>=1500.0?1.0f:(float)(elapsed/1500.0);
+              out=DW_FireFadeOut(now,end);
+              return in<out?in:out;
+          }
+          /* Stable thinning of the existing emission samples, no new RNG or particles. */
+          static inline int DW_FireEmit(int time,int entity,float fade)
+          {
+              unsigned int h;
+              if(fade>=1.0f) return 1;
+              if(fade<=0.0f) return 0;
+              h=(unsigned int)time*0x9e3779b9u ^ (unsigned int)entity*0x85ebca6bu;
+              h^=h>>16; h*=0x7feb352du; h^=h>>15; h*=0x846ca68bu; h^=h>>16;
+              return (float)(h&65535u)<fade*65536.0f;
+          }
+          static inline int DW_FireSize(int size,float fade)
+          {
+              int result=(int)(size*fade+0.5f);
+              return result>0?result:1;
+          }
+          #endif
+          DW_FILE
+          cat > apply-fire-fade.py <<'DW_FILE'
+          from pathlib import Path
+          root=Path('source/SP/code')
+          def edit(name,pairs):
+              p=root/name
+              s=p.read_bytes().decode('latin-1')
+              for a,b in pairs:
+                  assert s.count(a)==1,(name,a[:160],s.count(a))
+                  s=s.replace(a,b,1)
+              p.write_bytes(s.encode('latin-1'))
+          def inc(name,header):
+              p=root/name
+              s=p.read_bytes().decode('latin-1')
+              key='#include "cg_local.h"' if name.startswith('cgame/') else '#include "g_local.h"'
+              assert s.count(key)==1,(name,key)
+              edit(name,[(key,key+'\n#include "'+header+'"')])
+          (root/'game/dw_entity_fire_fade.h').write_bytes(Path('dw_entity_fire_fade.h').read_bytes())
+          for n in ('cg_players.c','cg_ents.c','cg_weapons.c'):
+              inc('cgame/'+n,'../game/dw_entity_fire_fade.h')
+          inc('game/g_props.c','dw_entity_fire_fade.h')
+          edit('cgame/cg_players.c',[
+          ('''		// set the alpha
+          		alpha = ( cg.time - es->onFireStart ) / 1500.0;
+          		if ( alpha > 1.0 ) {
+          			alpha = ( es->onFireEnd - cg.time ) / 1500.0;
+          			if ( alpha > 1.0 ) {
+          				alpha = 1.0;
+          			}
+          		}''','''		// DARKWOLF_ENTITY_FIRE_FADE: preserve ignition ramp; fade before expiry.
+          		alpha = DW_FireBodyAlpha(cg.time, es->onFireStart, es->onFireEnd);''')
+          ])
+          edit('cgame/cg_ents.c',[
+          ('''	if ( CG_EntOnFire( cent ) ) {
+          		// play a flame blow sound when moving
+          		CG_S_AddLoopingSound( cent->currentState.number, cent->lerpOrigin, vec3_origin, cgs.media.flameBlowSound, (int)( 255.0 * ( 1.0 - fabs( cent->fireRiseDir[2] ) ) ) );
+          		// play a burning sound when not moving
+          		CG_S_AddLoopingSound( cent->currentState.number, cent->lerpOrigin, vec3_origin, cgs.media.flameSound, (int)( 0.3 * 255.0 * ( pow( cent->fireRiseDir[2],2 ) ) ) );''','''	if ( CG_EntOnFire( cent ) ) {
+          		float fireFade = DW_FireFadeOut(cg.time, cent->currentState.onFireEnd);
+          		// Fade existing loops without creating any additional sound sources.
+          		CG_S_AddLoopingSound( cent->currentState.number, cent->lerpOrigin, vec3_origin, cgs.media.flameBlowSound, (int)( fireFade * 255.0 * ( 1.0 - fabs( cent->fireRiseDir[2] ) ) ) );
+          		CG_S_AddLoopingSound( cent->currentState.number, cent->lerpOrigin, vec3_origin, cgs.media.flameSound, (int)( fireFade * 0.3 * 255.0 * ( pow( cent->fireRiseDir[2],2 ) ) ) );'''),
+          ('''		if ( cg_dlightEffectEnhance.integer ) {
+          			float firePulse = 0.88f + 0.12f * sin( 0.012f * (float)cg.time + 0.61f * (float)cent->currentState.number );
+          			CG_AddEffectLightToScene( cent->lerpOrigin, 155.0f + 35.0f * firePulse,
+          				1.00f * firePulse, 0.46f * firePulse, 0.12f * firePulse, 0,''','''		if ( cg_dlightEffectEnhance.integer && fireFade > 0.0f ) {
+          			float firePulse = 0.88f + 0.12f * sin( 0.012f * (float)cg.time + 0.61f * (float)cent->currentState.number );
+          			// Preserve radius, source identity and shadow policy; fade intensity only.
+          			CG_AddEffectLightToScene( cent->lerpOrigin, 155.0f + 35.0f * firePulse,
+          				1.00f * firePulse * fireFade, 0.46f * firePulse * fireFade, 0.12f * firePulse * fireFade, 0,''')
+          ])
+          edit('game/g_props.c',[
+          ('''	fx->s.angles[2]=mat==DW_IGNITION_TREE?30:22;
+          	fx->think=G_FreeEntity;''','''	fx->s.angles[2]=mat==DW_IGNITION_TREE?30:22;
+          	// Existing entity-state fields on our own transient FX only. No protocol change.
+          	fx->s.time=ent->s.onFireEnd;
+          	fx->s.time2=DW_IGNITION_FX_MARKER;
+          	fx->think=G_FreeEntity;''')
+          ])
+          edit('cgame/cg_weapons.c',[
+          ('''			CG_ParticleExplosion( "twiltb2", lastPos, vec3_origin, duration + (int)( rnd * 400 ), sizeStart, sizeEnd + (int)( rnd * 10 ) );   // fire''','''			// Only DarkWolf ignitable-prop emitters carry this marker.
+          			// Scripted fire columns, barrels, weapon flames and smoke stay unchanged.
+          			if ( es->eType == ET_FIRE_COLUMN_SMOKE && es->time2 == DW_IGNITION_FX_MARKER ) {
+          				float fade = DW_FireFadeOut(t, es->time);
+          				if ( DW_FireEmit(t, es->number, fade) ) {
+          					CG_ParticleExplosion( "twiltb2", lastPos, vec3_origin,
+          						duration + (int)( rnd * 400 ),
+          						DW_FireSize(sizeStart, fade),
+          						DW_FireSize(sizeEnd + (int)( rnd * 10 ), fade) );
+          				}
+          			} else {
+          				CG_ParticleExplosion( "twiltb2", lastPos, vec3_origin, duration + (int)( rnd * 400 ), sizeStart, sizeEnd + (int)( rnd * 10 ) );   // fire
+          			}''')
+          ])
+          # Guard scope: server ignition timing, material classification and finalization
+          # remain exactly as before, and renderer files are never modified.
+          print('PASS: body fade, existing light/sound fade, tagged prop particle fade; no renderer changes')
+          DW_FILE
+          cat > test-fire-fade.c <<'DW_FILE'
+          #include <assert.h>
+          #include <stdio.h>
+          #include "dw_entity_fire_fade.h"
+          int main(void) {
+              int t, n=0, m=0; float prior=1.0f;
+              assert(DW_FireFadeOut(0,10000)==1.0f);
+              assert(DW_FireFadeOut(8000,10000)==1.0f);
+              assert(DW_FireFadeOut(9000,10000)==0.5f);
+              assert(DW_FireFadeOut(10000,10000)==0.0f);
+              assert(DW_FireFadeOut(10001,10000)==0.0f);
+              for(t=8000;t<=10000;t++) {
+                  float x=DW_FireFadeOut(t,10000);
+                  assert(x>=0.0f && x<=prior && x<=1.0f); prior=x;
+              }
+              assert(DW_FireBodyAlpha(0,0,10000)==0);
+              assert(DW_FireBodyAlpha(750,0,10000)==0.5f);
+              assert(DW_FireBodyAlpha(1500,0,10000)==1);
+              assert(DW_FireBodyAlpha(9000,0,10000)==0.5f);
+              assert(DW_FireBodyAlpha(10000,0,10000)==0);
+              assert(DW_FireBodyAlpha(999,0,1000)<0.001f);
+              for(t=0;t<10000;t+=10) {
+                  assert(DW_FireEmit(t,100,1)==1);
+                  assert(DW_FireEmit(t,100,0)==0);
+                  n+=DW_FireEmit(t,100,0.25f);m+=DW_FireEmit(t,100,0.75f);
+              }
+              assert(n>180 && n<320 && m>680 && m<820 && n<m);
+              assert(DW_FireSize(30,1)==30 && DW_FireSize(30,0.5f)==15 && DW_FireSize(30,0.0f)==1);
+              puts("PASS: endpoints, monotonic 2000ms fade, short burns, deterministic thinning, unchanged full intensity, size");
+              return 0;
+          }
+          DW_FILE
+          cat > package-fire-fade.py <<'DW_FILE'
+          import os, json, sys
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          sys.path.insert(0,'integration/localvol-production')
+          from prepare import digest, unpack, checksum_index, inspect_configs, inspect_binaries, write_zip, write_source_archive, RUNTIME_SUFFIXES
+          base=unpack(Path('incoming/base.zip'))
+          assert base['SHA256SUMS.txt']==checksum_index({n:d for n,d in base.items() if n!='SHA256SUMS.txt'})
+          m=json.loads(base['PRODUCTION_MANIFEST.json'])
+          assert m['promotion_run']==46375622220 and m['promotion_commit']=='e95b38d5d5596adb351d2ca70f8dad45dc53278b'
+          src=Path('source')
+          index=(src/'SOURCE_SHA256SUMS.txt').read_bytes()
+          assert digest(index)==m['source_index_sha256']
+          prior={n:h for h,n in (l.split('  ',1) for l in index.decode().splitlines())}
+          sources={p.relative_to(src).as_posix():p.read_bytes() for p in (src/'SP').rglob('*') if p.is_file() and 'build' not in p.relative_to(src/'SP').parts}
+          changed={n for n,d in sources.items() if n not in prior or digest(d)!=prior[n]}
+          assert prior.keys()<=sources.keys()
+          assert changed=={'SP/code/cgame/cg_players.c','SP/code/cgame/cg_ents.c','SP/code/cgame/cg_weapons.c','SP/code/game/g_props.c','SP/code/game/dw_entity_fire_fade.h','SP/code/rend2/tr_backend.c'},changed
+          runtime={n:d for n,d in base.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}
+          assert len(runtime)==30
+          build=src/'SP/build/release-mingw32-x86_64'
+          v1=unpack(Path('incoming/v1.zip'))
+          assert v1['SHA256SUMS.txt']==checksum_index({n:d for n,d in v1.items() if n!='SHA256SUMS.txt'})
+          v1m=json.loads(v1['ENTITY_FIRE_FADE_TEST_MANIFEST.json'])
+          assert v1m['build_run']==46580597319 and v1m['build_commit']=='ffd8b0b686571e6685b05b1ee89edfa7986c673a'
+          assert digest(v1['Main/qagame_sp_x64.dll'])==v1m['changed_runtime_sha256']['Main/qagame_sp_x64.dll']
+          runtime['Main/qagame_sp_x64.dll']=v1['Main/qagame_sp_x64.dll']
+          modules={'Main/cgame_sp_x64.dll','Main/qagame_sp_x64.dll','renderer_sp_rend2_x64.dll'}
+          for n in modules-{'Main/qagame_sp_x64.dll'}:
+              candidates=list(build.rglob(Path(n).name))
+              assert len(candidates)==1,(n,candidates)
+              runtime[n]=candidates[0].read_bytes()
+          assert {n for n,d in runtime.items() if d!=base[n]}==modules
+          inspect_configs(runtime)
+          expected=m['binary_and_import_audit']
+          for n in modules: expected[n]['sha256']=digest(runtime[n])
+          with TemporaryDirectory() as tmp:
+              audit=inspect_binaries(Path(tmp),runtime,{'architecture_and_imports':expected})
+          assert {n for n,d in runtime.items() if d!=v1[n]}=={'Main/cgame_sp_x64.dll','renderer_sp_rend2_x64.dll'}
+          assert b'entityOnFire1' in runtime['renderer_sp_rend2_x64.dll']
+          assert b'r_flareGpuVisibility' in runtime['renderer_sp_rend2_x64.dll']
+          assert b'flare_batch_dispatches' in runtime['renderer_sp_rend2_x64.dll']
+          from prepare import VOLUMETRIC_SHADERS
+          for shader in VOLUMETRIC_SHADERS:
+              n=f'SP/code/rend2/glsl/{shader}.glsl'
+              assert digest(sources[n])==prior[n]
+              assert b''.join(l.rstrip()+b'\n' for l in sources[n].splitlines()) in runtime['renderer_sp_rend2_x64.dll']
+          out=Path('dist');out.mkdir(exist_ok=True)
+          name='DarkWolf_Rend2_Entity_Fire_Fade_V2_Test_Win64'
+          source_name='DarkWolf_Rend2_Entity_Fire_Fade_V2_Exact_Source'
+          source_file=out/(source_name+'.tar.gz')
+          new_index=checksum_index(sources)
+          extra={p.relative_to(src).as_posix():p.read_bytes() for p in (src/'integration').rglob('*') if p.is_file()}
+          for n in ('apply-fire-fade.py','apply-fire-overlay-v2.py','dw_entity_fire_fade.h','test-fire-fade.c'):
+              extra['integration/entity-fire-fade/'+n]=Path(n).read_bytes()
+          write_source_archive(source_file,{**sources,**extra,'SOURCE_SHA256SUMS.txt':new_index},root=source_name)
+          report="""# DarkWolf Rend2 — Entity Fire Smooth Fade V2
+          Isolated follow-up to V1 Run 46580597319, protected PERF-02B.1 Run 46375622220. User video 2: environment light fades, dark corpse appearance changes abruptly between sampled 8.68 and 8.76 seconds.
+          Confirmed code: burn-only REFLAG_FORCE_LOD selects lowest MD3 LOD / halves MDS detail; removed this condition while preserving camera and script LOD. Only visual overlay submissions now RF_NOSHADOW; body still submitted normally. The two exact shader names entityOnFire1/2 are excluded in depth-only passes before SSGI mask bypass, so neither shell can write geometry masks or shadow depth. No global caster policy or shader asset change. V1 smoothstep, light/sound fade and prop emission retained.
+          Only cgame and renderer change versus V1. qagame stays byte-identical to V1. Original engine and all other baseline runtime files unchanged. No PBO changes; PERF-02B.1 retained. V1 is not promoted. The actual visual contribution of LOD vs depth/shadow artifacts cannot be isolated by video alone; in-game V2 acceptance pending. C tests and source-scope checks, Win64 build, PE/import audit, runtime hashes and embedded production GLSL checked.
+          """
+          manifest={'status':'ENTITY_FIRE_FADE_V2_TEST','prior_test_run':46580597319,'prior_test_zip_sha256':digest(Path('incoming/v1.zip').read_bytes()),'v2_changes':['stable normal body LOD','fire shell only RF_NOSHADOW','exact fire shell names excluded from depth fill including SSGI'],'build_run':int(os.environ['GITHUB_RUN_ID']),'build_commit':os.environ['GITHUB_SHA'],
+          'base_run':46375622220,'base_commit':m['promotion_commit'],'base_zip_sha256':digest(Path('incoming/base.zip').read_bytes()),
+          'changed_source_paths':sorted(changed),'changed_runtime_files':sorted(modules),'unchanged_runtime_sha256':{n:digest(d) for n,d in runtime.items() if n not in modules},
+          'changed_runtime_sha256':{n:digest(runtime[n]) for n in modules},'binary_and_import_audit':audit,
+          'fade_duration_ms':2000,'unit_tests':'PASS','visual_acceptance':'pending','source_index_sha256':digest(new_index),'source_archive_sha256':digest(source_file.read_bytes())}
+          clean={n:d for n,d in base.items() if n not in {'SHA256SUMS.txt','PRODUCTION_MANIFEST.json','README_RU.md','CHANGELOG_RU.md','PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md'}}
+          clean.update(runtime)
+          clean['docs/PERF02B1_BASE_PRODUCTION_MANIFEST.json']=base['PRODUCTION_MANIFEST.json']
+          clean['README_RU.md']=report.encode()
+          clean['CHANGELOG_RU.md']=('# Entity Fire Smooth Fade\n\n'+report+'\n'+base['CHANGELOG_RU.md'].decode()).encode()
+          clean['ENTITY_FIRE_FADE_TEST_MANIFEST.json']=(json.dumps(manifest,indent=2)+'\n').encode()
+          clean['SHA256SUMS.txt']=checksum_index(clean)
+          write_zip(out/(name+'.zip'),clean,root=name)
+          (out/'ENTITY_FIRE_FADE_TEST_MANIFEST.json').write_bytes(clean['ENTITY_FIRE_FADE_TEST_MANIFEST.json'])
+          (out/'ENTITY_FIRE_FADE_REPORT.md').write_text(report)
+          (out/'SHA256SUMS.txt').write_bytes(checksum_index({p.name:p.read_bytes() for p in out.iterdir()}))
+          print('PASS: only cgame and renderer differ from V1; V1 qagame retained; original engine/configs preserved; PERF-02B.1 and production GLSL retained.')
+          DW_FILE
+          python3 -B apply-fire-fade.py
+          cat > apply-fire-overlay-v2.py <<'DW_V2'
+          from pathlib import Path
+          root=Path('source/SP/code')
+          def edit(name,pairs):
+              p=root/name
+              s=p.read_bytes().decode('latin-1')
+              for a,b in pairs:
+                  assert s.count(a)==1,(name,a[:160],s.count(a))
+                  s=s.replace(a,b,1)
+              p.write_bytes(s.encode('latin-1'))
+          # Preserve the same normal/camera/script-controlled LOD for the underlying
+          # body and its fire shell. The original burn-only FORCE_LOD chooses lowest
+          # MD3 LOD, and halves the MDS lod fraction; this changes geometry at expiry.
+          edit('cgame/cg_players.c',[
+          ('''		if ( CG_EntOnFire( &cg_entities[es->number] ) ) {
+          			ent->reFlags |= REFLAG_FORCE_LOD;
+          		}
+          
+          		trap_R_AddRefEntityToScene( ent );''','''		// DW_BODY_FIRE_OVERLAY_V2: normal body LOD must not depend on burn state.
+          		// Keep camera and existing script-controlled LOD flags untouched.
+          		trap_R_AddRefEntityToScene( ent );'''),
+          ('''	if ( onFire ) {
+          		if ( alpha < 0.0 ) {
+          			alpha = 0.0;
+          		}
+          		ent->shaderRGBA[3] = ( unsigned char )( 255.0 * alpha );''','''	if ( onFire && alpha >= 1.0f / 255.0f ) {
+          		ent->shaderRGBA[3] = ( unsigned char )( 255.0 * alpha );
+          		// Only the two visual shell submissions are non-casters.
+          		// The base body was already submitted; backupRefEnt restores flags.
+          		ent->renderfx |= RF_NOSHADOW;''')
+          ])
+          # The regular depth pass already excludes additive stages by sort, but the
+          # entity SSGI mask bypasses that rejection, and unified shadow views classify
+          # materials separately. Make the two known additive shells unconditionally
+          # color-only in all depth-fill passes. No change to any other shader.
+          edit('rend2/tr_backend.c',[
+          ('''	if (!backEnd.depthFill || !shader)
+          		return qfalse;
+          	if (backEnd.ssgiEntityDepthFill && r_ssgiEntityMaskMode && r_ssgiEntityMaskMode->integer > 0)''','''	if (!backEnd.depthFill || !shader)
+          		return qfalse;
+          	// DW_BODY_FIRE_OVERLAY_V2: these two additive model overlays are not
+          	// independent geometry. Never let them overwrite scene/SSGI depth or
+          	// enter depth-only shadow passes, regardless of their opacity.
+          	if (!Q_stricmp(shader->name, "entityOnFire1") ||
+          		!Q_stricmp(shader->name, "entityOnFire2"))
+          		return qtrue;
+          	if (backEnd.ssgiEntityDepthFill && r_ssgiEntityMaskMode && r_ssgiEntityMaskMode->integer > 0)''')
+          ])
+          # Check restoration and the source-level invariants that caused the pop.
+          s=(root/'cgame/cg_players.c').read_text(encoding='latin-1')
+          f=s[s.index('void CG_AddRefEntityWithPowerups('):s.index('char    *vtosf(')]
+          assert 'DW_FireBodyAlpha(cg.time, es->onFireStart, es->onFireEnd)' in f
+          assert 'ent->reFlags |= REFLAG_FORCE_LOD;' in f and f.count('ent->reFlags |= REFLAG_FORCE_LOD;')==1
+          assert f.index('ent->renderfx |= RF_NOSHADOW;')<f.index('ent->customShader = cgs.media.onFireShader;')<f.index('*ent = backupRefEnt;')
+          b=(root/'rend2/tr_backend.c').read_text(encoding='latin-1')
+          assert b.count('DW_BODY_FIRE_OVERLAY_V2')==1
+          assert 'if (!Q_stricmp(shader->name, "entityOnFire1")' in b
+          assert (root/'rend2/tr_gpu_flare_batch.inc').is_file()
+          print('PASS: body LOD independent of ignition; visual shells do not cast duplicate projected shadows or write scene/SSGI/shadow depth; prior 2-second fade retained')
+          DW_V2
+          python3 -B apply-fire-overlay-v2.py
+          cc -std=c99 -Wall -Wextra -Werror -O2 test-fire-fade.c -o test-fire-fade
+          ./test-fire-fade
+      - name: Install Win64 toolchain
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -y --no-install-recommends install gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 build-essential jq
+      - name: Compile Win64 game modules with pinned production flags
+        run: |
+          mkdir logs
+          make -C source/SP -j4 release VERSION=1.51d-SP_DarkWolf-Lamp-Control-V12-Exact-Visible \
+            PLATFORM=mingw32 ARCH=x86_64 BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 \
+            BUILD_GAME_QVM=0 BUILD_BASEGAME=1 BUILD_RENDERER_REND2=1 USE_RENDERER_DLOPEN=1 \
+            CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix \
+            WINDRES=x86_64-w64-mingw32-windres > logs/win64.log 2>&1 \
+            || { tail -150 logs/win64.log; exit 1; }
+          find source/SP/build/release-mingw32-x86_64 -type f \( -name cgame_sp_x64.dll -o -name qagame_sp_x64.dll -o -name renderer_sp_rend2_x64.dll \) -exec x86_64-w64-mingw32-strip --strip-debug {} +
+      - name: Verify narrowly scoped renderer change and package test runtime
+        run: |
+          python3 -B package-fire-fade.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Entity_Fire_Fade_V2_Test
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: Entity_Fire_Fade_Build_Log
+          path: logs/win64.log
+          if-no-files-found: ignore
+      - name: Publish one separate test release
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --title 'DarkWolf Rend2 — Entity Fire Smooth Fade V2 (Win64)' --notes 'V2: stable body LOD and color-only fire shells in depth/shadow/SSGI passes; preserves V1 fade, prop logic and PERF-02B.1. Only cgame and renderer changed vs V1; original engine and V1 qagame retained. In-game visual acceptance pending. Stable release unchanged.' dist/*
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name==$tag) | .id')"
+          test -n "$id"
+          api="repos/$GITHUB_REPOSITORY/releases/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha and (.assets|length)==5'
+          for f in dist/*; do
+            expected="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            gh api "$api" | jq -e --arg n "$(basename "$f")" --arg d "$expected" 'any(.assets[]; .name==$n and .digest==$d and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
