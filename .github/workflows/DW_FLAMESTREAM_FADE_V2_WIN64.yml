@@ -1,0 +1,190 @@
+name: DarkWolf Flamestream Smooth Fade V2 Win64
+on:
+  push:
+    branches: [fix/dw-flamestream-visual-fade-20261201]
+    paths: ['.github/workflows/DW_FLAMESTREAM_FADE_V2_WIN64.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-flamestream-smooth-fade-v2-test-20261201
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify exact V1 source and runtime
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/46602817902" | jq -e '.conclusion=="success" and .head_sha=="dcec1c17c6435ef8cbec95bdb0fe8d1f9a8e857d"'
+          mkdir incoming source
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/dw-flamestream-smooth-fade-test-20261201"
+          curl -fLsS --retry 3 "$base/DarkWolf_Rend2_Flamestream_Smooth_Fade_Test_Win64.zip" -o incoming/base.zip
+          curl -fLsS --retry 3 "$base/DarkWolf_Rend2_Flamestream_Smooth_Fade_Exact_Source.tar.gz" -o incoming/source.tar.gz
+          cat <<'SUMS' | sha256sum -c
+          6e9fc51a696bf2fc1fa1341138056b6ba1526a7e70ef447af45e049ebd7d7b2b  incoming/base.zip
+          57d769600b20957ab4df0dcb2ad91d70f9d50b755b7fc25707fbd801db529e15  incoming/source.tar.gz
+          SUMS
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+          grep -nE '#define[[:space:]]+FLAMETHROWER_RANGE' source/SP/code/game/*.h || true
+      - name: Adjust fade window and verify continuity
+        run: |
+          cat > apply-flamestream-v2.py <<'DW_FILE'
+          from pathlib import Path
+          p=Path('source/SP/code/cgame/dw_flamestream_fade.h')
+          s=p.read_bytes()
+          old=b'/* Last 60% of existing lifetime, at most 450 ms. */\n    window=life*0.6;\n    if(window>450.0) window=450.0;'
+          new=b'/* Last 80% of existing lifetime, at most 600 ms. */\n    window=life*0.8;\n    if(window>600.0) window=600.0;'
+          assert s.count(old)==1
+          p.write_bytes(s.replace(old,new))
+          print('PASS: fade window scaled by 4/3, original curve and particle lifetime unchanged')
+          DW_FILE
+          cat > test-flamestream-v2.c <<'DW_FILE'
+          #include <assert.h>
+          #include <math.h>
+          #include <stdio.h>
+          #include "source/SP/code/cgame/dw_flamestream_fade.h"
+          static float oldfade(int now,int start,int end) {
+              double life=(double)end-start, left=(double)end-now, window=life*0.6;
+              if(life<=0 || left<=0) return 0;
+              if(window>450) window=450;
+              if(left>=window) return 1;
+              float x=(float)(left/window);
+              return x*x*(3-2*x);
+          }
+          int main(void) {
+              for(int life=100;life<=1600;life+=25) {
+                  float prev=1.0f;
+                  int end=1000+life, diff=0;
+                  assert(DW_FlameStreamFade(1000,1000,end)==1.0f);
+                  for(int t=1000;t<=end;t++){
+                      float f=DW_FlameStreamFade(t,1000,end);
+                      float r=590.0f*sqrtf(f);
+                      assert(f>=0 && f<=1 && f<=prev);
+                      assert(f<=oldfade(t,1000,end)+0.000001f);
+                      if(f<oldfade(t,1000,end)-0.000001f) diff++;
+                      assert(fabsf(r*r/(590.0f*590.0f)-f)<0.000002f);
+                      prev=f;
+                  }
+                  assert(prev==0 && diff>0);
+                  assert(DW_FlameStreamFade(end+1,1000,end)==0);
+              }
+              assert(DW_FlameStreamFade(1400,1000,2000)==1);
+              assert(DW_FlameStreamFade(1700,1000,2000)==0.5f);
+              puts("PASS: V2 is monotonic and reaches zero at original expiry; fade longer for all tested lifetimes, no new emission");
+              return 0;
+          }
+          DW_FILE
+          cat > package-fire-fade.py <<'DW_FILE'
+          import os,json,sys
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          sys.path.insert(0,'integration/localvol-production')
+          from prepare import digest,unpack,checksum_index,inspect_configs,inspect_binaries,write_zip,write_source_archive,RUNTIME_SUFFIXES,VOLUMETRIC_SHADERS
+          base=unpack(Path('incoming/base.zip'))
+          assert base['SHA256SUMS.txt']==checksum_index({n:d for n,d in base.items() if n!='SHA256SUMS.txt'})
+          m=json.loads(base['FLAMESTREAM_FADE_TEST_MANIFEST.json'])
+          assert m['build_run']==46602817902 and m['build_commit']=='dcec1c17c6435ef8cbec95bdb0fe8d1f9a8e857d' and m['base_run']==46601094870
+          src=Path('source')
+          index=(src/'SOURCE_SHA256SUMS.txt').read_bytes()
+          assert digest(index)==m['source_index_sha256']
+          prior={n:h for h,n in (l.split('  ',1) for l in index.decode().splitlines())}
+          sources={p.relative_to(src).as_posix():p.read_bytes() for p in (src/'SP').rglob('*') if p.is_file() and 'build' not in p.relative_to(src/'SP').parts}
+          changed={n for n,d in sources.items() if n not in prior or digest(d)!=prior[n]}
+          assert prior.keys()==sources.keys()
+          assert changed=={'SP/code/cgame/dw_flamestream_fade.h'},changed
+          runtime={n:d for n,d in base.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}
+          assert len(runtime)==30 and {n:digest(d) for n,d in runtime.items()}=={**m['unchanged_runtime_sha256'],**m['changed_runtime_sha256']}
+          build=src/'SP/build/release-mingw32-x86_64'
+          modules={'Main/cgame_sp_x64.dll'}
+          for n in modules:
+              candidates=list(build.rglob(Path(n).name))
+              assert len(candidates)==1,(n,candidates)
+              runtime[n]=candidates[0].read_bytes()
+          assert {n for n,d in runtime.items() if d!=base[n]}==modules
+          inspect_configs(runtime)
+          expected=m['binary_and_import_audit']
+          for n in modules: expected[n]['sha256']=digest(runtime[n])
+          with TemporaryDirectory() as tmp:
+              audit=inspect_binaries(Path(tmp),runtime,{'architecture_and_imports':expected})
+          renderer=runtime['renderer_sp_rend2_x64.dll']
+          assert b'r_flareGpuVisibility' in renderer and b'flare_batch_dispatches' in renderer
+          for shader in VOLUMETRIC_SHADERS:
+              n=f'SP/code/rend2/glsl/{shader}.glsl'
+              assert digest(sources[n])==prior[n]
+              assert b''.join(l.rstrip()+b'\n' for l in sources[n].splitlines()) in renderer
+          out=Path('dist');out.mkdir(exist_ok=True)
+          name='DarkWolf_Rend2_Flamestream_Smooth_Fade_V2_Test_Win64'
+          source_name='DarkWolf_Rend2_Flamestream_Smooth_Fade_V2_Exact_Source'
+          source_file=out/(source_name+'.tar.gz')
+          new_index=checksum_index(sources)
+          extra={p.relative_to(src).as_posix():p.read_bytes() for p in (src/'integration').rglob('*') if p.is_file()}
+          for n in ('apply-flamestream-v2.py','test-flamestream-v2.c'):
+              extra['integration/flamestream-fade/'+n]=Path(n).read_bytes()
+          write_source_archive(source_file,{**sources,**extra,'SOURCE_SHA256SUMS.txt':new_index},root=source_name)
+          report="""# DarkWolf Rend2 — Flamestream Smooth Fade V2
+          Exact V1 Run 46602817902, based on protected Clean Production Run 46601094870. User found V1 acceptable and requested slightly smoother extinction. Only the fade window in dw_flamestream_fade.h changes from min(450 ms,60% of existing lifetime) to min(600 ms,80% of existing lifetime), scaling both bounds by 4/3 so even shorter-lived particles actually get a longer envelope. The curve starts earlier and reaches zero at the original expiry; it does not prolong flame lifetime. This may dim aging particles somewhat earlier. No change to emission, damage, renderer, materials, blue pilot, lighting algorithm, accepted Entity Fire V3 or PERF-02B.1. Only cgame DLL replaced; other 29 runtime files byte-identical to V1. Automatic curve tests and source scope verified; visual acceptance and FPS not independently confirmed. V1 retained for rollback.
+          """
+          manifest={'status':'FLAMESTREAM_SMOOTH_FADE_V2_TEST','prior_test_run':46602817902,'prior_test_commit':m['build_commit'],'build_run':int(os.environ['GITHUB_RUN_ID']),'build_commit':os.environ['GITHUB_SHA'],'base_run':46601094870,'base_commit':m['base_commit'],'base_zip_sha256':m['base_zip_sha256'],'prior_test_zip_sha256':digest(Path('incoming/base.zip').read_bytes()),'changed_source_paths':sorted(changed),'changed_runtime_files':sorted(modules),'unchanged_runtime_sha256':{n:digest(d) for n,d in runtime.items() if n not in modules},'changed_runtime_sha256':{n:digest(runtime[n]) for n in modules},'binary_and_import_audit':audit,'fade_window':'min(600ms, 80% of actual chunk lifetime)','unit_tests':'PASS','visual_acceptance':'pending','source_index_sha256':digest(new_index),'source_archive_sha256':digest(source_file.read_bytes())}
+          clean={n:d for n,d in base.items() if n not in {'SHA256SUMS.txt','FLAMESTREAM_FADE_TEST_MANIFEST.json','README_RU.md','CHANGELOG_RU.md'}}
+          clean.update(runtime)
+          clean['docs/FLAMESTREAM_FADE_V1_TEST_MANIFEST.json']=base['FLAMESTREAM_FADE_TEST_MANIFEST.json']
+          clean['README_RU.md']=report.encode()
+          clean['CHANGELOG_RU.md']=(report+'\n'+base['CHANGELOG_RU.md'].decode()).encode()
+          clean['FLAMESTREAM_FADE_TEST_MANIFEST.json']=(json.dumps(manifest,indent=2)+'\n').encode()
+          clean['SHA256SUMS.txt']=checksum_index(clean)
+          write_zip(out/(name+'.zip'),clean,root=name)
+          (out/'FLAMESTREAM_FADE_TEST_MANIFEST.json').write_bytes(clean['FLAMESTREAM_FADE_TEST_MANIFEST.json'])
+          (out/'FLAMESTREAM_FADE_REPORT.md').write_text(report)
+          (out/'SHA256SUMS.txt').write_bytes(checksum_index({p.name:p.read_bytes() for p in out.iterdir()}))
+          print('PASS: one modified client DLL, 29 unchanged runtime files; exact source archived.')
+          DW_FILE
+          python3 -B apply-flamestream-v2.py
+          cc -std=c99 -Wall -Wextra -Werror -O2 test-flamestream-v2.c -lm -o test-flamestream-v2
+          ./test-flamestream-v2
+      - name: Install Win64 toolchain
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -y --no-install-recommends install gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 build-essential jq
+      - name: Compile Win64 game modules with pinned production flags
+        run: |
+          mkdir logs
+          make -C source/SP -j4 release VERSION=1.51d-SP_DarkWolf-Lamp-Control-V12-Exact-Visible \
+            PLATFORM=mingw32 ARCH=x86_64 BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 \
+            BUILD_GAME_QVM=0 BUILD_BASEGAME=1 BUILD_RENDERER_REND2=1 USE_RENDERER_DLOPEN=1 \
+            CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix \
+            WINDRES=x86_64-w64-mingw32-windres > logs/win64.log 2>&1 \
+            || { tail -150 logs/win64.log; exit 1; }
+          find source/SP/build/release-mingw32-x86_64 -type f \( -name cgame_sp_x64.dll -o -name qagame_sp_x64.dll -o -name renderer_sp_rend2_x64.dll \) -exec x86_64-w64-mingw32-strip --strip-debug {} +
+      - name: Verify narrow source and binary changes
+        run: |
+          python3 -B package-fire-fade.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Flamestream_Smooth_Fade_V2_Test
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: Entity_Fire_Fade_Build_Log
+          path: logs/win64.log
+          if-no-files-found: ignore
+      - name: Publish one separate test release
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --title 'DarkWolf Rend2 — Flamestream Smooth Fade V2 (Win64)' --notes 'V2: fade window up to 600 ms, 80% of original particle lifetime. Only cgame changed from V1 Run 46602817902; renderer and other 29 runtime files preserved. No lifetime extension. Visual acceptance pending. V1 retained.' dist/*
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name==$tag) | .id')"
+          test -n "$id"
+          api="repos/$GITHUB_REPOSITORY/releases/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha and (.assets|length)==5'
+          for f in dist/*; do
+            expected="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            gh api "$api" | jq -e --arg n "$(basename "$f")" --arg d "$expected" 'any(.assets[]; .name==$n and .digest==$d and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
