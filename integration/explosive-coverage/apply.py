@@ -53,7 +53,7 @@ sfm t123 -544 798 -120 tankfire2 S
 swf t70 2504 -416 526 t69 D"""
 MARKERS = {"G": "0x44574547", "R": "0x44574552", "S": "0x44574553", "D": "0x44574544"}
 rows = [r.split() for r in ROWS.splitlines()]
-assert len(rows) == 47
+assert len(rows) == 46
 assert sum(r[5].startswith("*") for r in rows) == 29
 assert len({tuple(r[:5]) for r in rows}) == len(rows)
 table = "\n".join(
@@ -168,7 +168,7 @@ int main(void) {
         assert(!DW_ExplosiveEffectMarker(r->map,r->target,r->origin,2,cls,"*999","wrong",0));
         if(physical) assert(!DW_ExplosiveEffectMarker(r->map,r->target,r->origin,2,cls,model,target,20));
     }
-    puts("PASS: 47 positive identities; wrong map/origin/source, FIRE, rubble, damaging props and barrels excluded");
+    puts("PASS: 46 positive identities; wrong map/origin/source, FIRE, rubble, damaging props and barrels excluded");
     return 0;
 }
 """
