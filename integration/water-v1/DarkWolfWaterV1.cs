@@ -119,12 +119,50 @@ public static class DarkWolfWaterV1 {
     static string Scroll(string stage,string x,string y) {
         var r=new Regex(@"(?im)^([ \t]*tcmod[ \t]+scroll[ \t]+)[-+.0-9]+[ \t]+[-+.0-9]+(?=[ \t\r]*$)");
         Require(r.Matches(stage).Count==1,"Reference animation is not a single supported scroll");
-        return r.Replace(stage,"1"+x+" "+y);
+        return r.Replace(stage, match => match.Groups[1].Value + x + " " + y);
     }
     static string Scale(string stage,string x,string y) {
         var r=new Regex(@"(?im)^([ \t]*tcmod[ \t]+scale[ \t]+)[-+.0-9]+[ \t]+[-+.0-9]+(?=[ \t\r]*$)");
         Require(r.Matches(stage).Count==1,"Reference animation has unsupported scale");
-        return r.Replace(stage,"1"+x+" "+y);
+        return r.Replace(stage, match => match.Groups[1].Value + x + " " + y);
+    }
+    // Fail closed on an unknown stage token, just as Rend2 ParseStage does.
+    // This checks the exact generated token stream, not just the stage count.
+    static void ValidateStage(string stage, bool lightmap, string name) {
+        var ts=Tokens(stage);
+        Require(ts.Length>=2 && ts[0]=="{" && ts[ts.Length-1]=="}","Invalid stage braces: "+name);
+        int i=1, maps=0, scales=0, scrolls=0, transforms=0, blends=0, rgbs=0, fogs=0;
+        while(i<ts.Length-1) {
+            string op=ts[i++];
+            if(op=="map") {
+                Require(i<ts.Length-1 && (lightmap?ts[i]=="$lightmap":ts[i].StartsWith(Prefix+"pool3d_")),"Invalid map: "+name);
+                i++; maps++;
+            } else if(op=="blendfunc") {
+                Require(i+1<ts.Length-1 && ts[i]=="gl_dst_color" && ts[i+1]==(lightmap?"gl_zero":"gl_one"),"Invalid blend: "+name);
+                i+=2; blends++;
+            } else if(op=="rgbgen") {
+                Require(i<ts.Length-1 && ts[i]=="identity","Invalid rgbgen: "+name);
+                i++; rgbs++;
+            } else if(op=="fog") {
+                Require(!lightmap && i<ts.Length-1 && ts[i]=="on","Invalid fog: "+name);
+                i++; fogs++;
+            } else if(op=="tcmod") {
+                Require(!lightmap && i<ts.Length-1,"Invalid tcmod: "+name);
+                string mode=ts[i++];
+                int count;
+                if(mode=="scale"){count=2; scales++;}
+                else if(mode=="scroll"){count=2; scrolls++;}
+                else if(mode=="transform"){count=6; transforms++;}
+                else throw new InvalidDataException("Unknown tcmod "+mode+" in "+name);
+                Require(i+count<=ts.Length-1,"Missing tcmod operands: "+name);
+                for(int n=0;n<count;n++){
+                    double v;
+                    Require(Double.TryParse(ts[i++],System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out v) && !Double.IsNaN(v) && !Double.IsInfinity(v),"Invalid tcmod number: "+name);
+                }
+            } else throw new InvalidDataException("Unknown stage directive "+op+" in "+name);
+        }
+        Require(i==ts.Length-1 && maps==1 && blends==1 && rgbs==1 && fogs<=1 && transforms<=1,"Invalid stage directive count: "+name);
+        Require(lightmap?(scales==0&&scrolls==0&&transforms==0):(scales==1&&scrolls==1),"Missing tcmod scale/scroll: "+name);
     }
     static bool Contains(string text,string sequence) {return (" "+Canon(text)+" ").Contains(" "+sequence+" ");}
     static string Make(Material m,Material reference,HashSet<string> images) {
@@ -191,6 +229,14 @@ public static class DarkWolfWaterV1 {
         foreach(string root in new[]{baseMain,homeMain}.Distinct(StringComparer.OrdinalIgnoreCase)){
             Require(!Directory.GetFiles(root,"*").Any(p=>p.EndsWith(".pk3.pending",StringComparison.OrdinalIgnoreCase)),"Pending texture pack; launch/exit protected base first");
         }
+        // Never silently stack a renamed V1 overlay (for example the user's
+        // zzzzzzz_darkwolf_water_v1.pk3) with the canonical overlay.
+        foreach(string root in new[]{baseMain,homeMain}.Distinct(StringComparer.OrdinalIgnoreCase))
+            foreach(string p in Directory.GetFiles(root,"*").Where(x=>x.EndsWith(".pk3",StringComparison.OrdinalIgnoreCase))){
+                if(String.Equals(Path.GetFullPath(p),Path.GetFullPath(output),StringComparison.OrdinalIgnoreCase))continue;
+                using(var z=ZipFile.OpenRead(p))
+                    Require(z.GetEntry(Marker)==null,"Old Water V1 overlay detected: "+p+". Remove or move it out of Main before installing V1.1.");
+            }
         foreach(string p in Directory.GetFiles(homeMain,"*").Where(x=>x.EndsWith(".pk3",StringComparison.OrdinalIgnoreCase)&&!Path.GetFileName(x).StartsWith("mp_",StringComparison.OrdinalIgnoreCase)))
             Require(StringComparer.Ordinal.Compare(Key(Path.GetFileName(p)),Key(Overlay))<=0,"Higher priority home pak detected: "+Path.GetFileName(p));
         HashSet<string> images;
@@ -231,9 +277,19 @@ public static class DarkWolfWaterV1 {
             }
             string mtr=path.EndsWith(".mtr")?path:path.Substring(0,path.Length-7)+".mtr";
             Require(files.ContainsKey(mtr.Substring(0,mtr.Length-4)+".shader"),"Missing enumerated .shader twin: "+mtr);
+            foreach(var material in newer)
+                for(int stageIndex=0;stageIndex<material.Stages.Count;stageIndex++)
+                    ValidateStage(material.Stages[stageIndex],stageIndex==material.Stages.Count-1,material.Name);
             overrides.Add(mtr,Latin.GetBytes(after));
         }
         Require(overrides.Count>0,"No override generated");
+        // Regression reproducer: the actual corrupt directive lines from the
+        // user's V1 PK3 must never pass the stage validator.
+        bool rejected=false;
+        try {ValidateStage("{ map textures/liquids/pool3d_5c.tga blendfunc GL_dst_color GL_one rgbgen identity 12 2 1-.018 .001 }",false,"V1_broken_fixture");}
+        catch(InvalidDataException){rejected=true;}
+        Require(rejected,"Regression: malformed V1 stage accepted");
+        Console.WriteLine("PASS: strict generated stage syntax; malformed V1 regression fixture rejected.");
         // Only .mtr files, never .shader files; shader enumeration remains identical.
         // Verify installed effective definitions through the same material lookup.
         var simulated=new Dictionary<string,byte[]>(files,StringComparer.OrdinalIgnoreCase);
