@@ -1,0 +1,162 @@
+name: DarkWolf Entity Fire Smooth Fade V3 Win64
+on:
+  push:
+    branches: [fix/dw-entity-fire-fade-20261201]
+    paths: ['.github/workflows/DW_ENTITY_FIRE_FADE_V3_WIN64.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-entity-fire-smooth-fade-v3-test-20261201
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify exact V2 source and runtime
+        run: |
+          mkdir incoming source
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/dw-entity-fire-smooth-fade-v2-test-20261201"
+          curl -fLsS --retry 3 "$base/DarkWolf_Rend2_Entity_Fire_Fade_V2_Test_Win64.zip" -o incoming/v2.zip
+          curl -fLsS --retry 3 "$base/DarkWolf_Rend2_Entity_Fire_Fade_V2_Exact_Source.tar.gz" -o incoming/source.tar.gz
+          cat <<'SUMS' | sha256sum -c
+          002026083579a70d12d98615e2f2bad3910be887e41cc555c2a8d068c1b2dbe2  incoming/v2.zip
+          19be9c5f0d6160189a3d8b37a43f21a2e01dc619161e6c573710feb973b280c7  incoming/source.tar.gz
+          SUMS
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+      - name: Apply visual fade patch and test curve
+        run: |
+          cat > apply-fire-v3.py <<'DW_FILE'
+          from pathlib import Path
+          p=Path('source/SP/code/cgame/cg_ents.c')
+          s=p.read_bytes()
+          old=b'CG_AddEffectLightToScene( cent->lerpOrigin, 155.0f + 35.0f * firePulse,'
+          new=b'CG_AddEffectLightToScene( cent->lerpOrigin, (155.0f + 35.0f * firePulse) * sqrtf(fireFade),'
+          assert s.count(old)==1
+          p.write_bytes(s.replace(old,new))
+          print('PASS: only burning entity light radius is modified')
+          DW_FILE
+          cat > test-fire-v3.c <<'DW_FILE'
+          #include <assert.h>
+          #include <math.h>
+          #include "source/SP/code/game/dw_entity_fire_fade.h"
+          int main(void) {
+              float prev=1.0f;
+              for(int t=8000;t<=10000;t++){
+                  float f=DW_FireFadeOut(t,10000);
+                  float radius=185.0f*sqrtf(f);
+                  float weight=radius*radius/(185.0f*185.0f);
+                  assert(fabsf(weight-f)<0.000002f);
+                  assert(weight<=prev+0.000001f);
+                  if(t==8000) assert(weight==1.0f);
+                  if(t==10000) assert(weight==0.0f);
+                  prev=weight;
+              }
+              return 0;
+          }
+          DW_FILE
+          cat > package-fire-fade.py <<'DW_FILE'
+          import os,json,sys
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          sys.path.insert(0,'integration/localvol-production')
+          from prepare import digest,unpack,checksum_index,inspect_configs,inspect_binaries,write_zip,write_source_archive,RUNTIME_SUFFIXES
+          base=unpack(Path('incoming/v2.zip'))
+          assert base['SHA256SUMS.txt']==checksum_index({n:d for n,d in base.items() if n!='SHA256SUMS.txt'})
+          m=json.loads(base['ENTITY_FIRE_FADE_TEST_MANIFEST.json'])
+          assert m['build_run']==46583488636 and m['base_run']==46375622220
+          src=Path('source')
+          index=(src/'SOURCE_SHA256SUMS.txt').read_bytes()
+          assert digest(index)==m['source_index_sha256']
+          prior={n:h for h,n in (l.split('  ',1) for l in index.decode().splitlines())}
+          sources={p.relative_to(src).as_posix():p.read_bytes() for p in (src/'SP').rglob('*') if p.is_file() and 'build' not in p.relative_to(src/'SP').parts}
+          assert set(prior)==set(sources)
+          assert {n for n,d in sources.items() if digest(d)!=prior[n]}=={'SP/code/cgame/cg_ents.c'}
+          runtime={n:d for n,d in base.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}
+          assert len(runtime)==30
+          module='Main/cgame_sp_x64.dll'
+          candidates=list((src/'SP/build/release-mingw32-x86_64').rglob(Path(module).name))
+          assert len(candidates)==1
+          runtime[module]=candidates[0].read_bytes()
+          assert {n for n,d in runtime.items() if d!=base[n]}=={module}
+          inspect_configs(runtime)
+          expected=m['binary_and_import_audit']
+          expected[module]['sha256']=digest(runtime[module])
+          with TemporaryDirectory() as tmp:
+              audit=inspect_binaries(Path(tmp),runtime,{'architecture_and_imports':expected})
+          out=Path('dist');out.mkdir(exist_ok=True)
+          name='DarkWolf_Rend2_Entity_Fire_Fade_V3_Test_Win64'
+          source_name='DarkWolf_Rend2_Entity_Fire_Fade_V3_Exact_Source'
+          source_file=out/(source_name+'.tar.gz')
+          new_index=checksum_index(sources)
+          extra={p.relative_to(src).as_posix():p.read_bytes() for p in (src/'integration').rglob('*') if p.is_file()}
+          for n in ('apply-fire-v3.py','test-fire-v3.c'):
+              extra['integration/entity-fire-fade/'+n]=Path(n).read_bytes()
+          write_source_archive(source_file,{**sources,**extra,'SOURCE_SHA256SUMS.txt':new_index},root=source_name)
+          report="""# Entity Fire Smooth Fade V3
+          Based on V2 Run 46583488636 and PERF-02B.1. The burning entity light radius now fades with sqrt of the existing smoothstep factor. This makes the radius-squared contribution to model lighting direction approach zero. Existing RGB fade remains. Only cgame DLL changed; all 29 other runtime files match V2. The fire light range also decreases during extinction. Visual acceptance remains pending. Original game assets must be supplied by the user.
+          """
+          manifest={'status':'ENTITY_FIRE_FADE_V3_TEST','build_run':int(os.environ['GITHUB_RUN_ID']),'build_commit':os.environ['GITHUB_SHA'],'base_run':46375622220,'prior_test_run':46583488636,'changed_runtime_files':[module],'unchanged_runtime_sha256':{n:digest(d) for n,d in runtime.items() if n!=module},'changed_runtime_sha256':{module:digest(runtime[module])},'binary_and_import_audit':audit,'unit_tests':'PASS','visual_acceptance':'pending','source_index_sha256':digest(new_index),'source_archive_sha256':digest(source_file.read_bytes())}
+          clean={n:d for n,d in base.items() if n not in {'SHA256SUMS.txt','ENTITY_FIRE_FADE_TEST_MANIFEST.json','README_RU.md','CHANGELOG_RU.md'}}
+          clean.update(runtime)
+          clean['docs/ENTITY_FIRE_FADE_V2_TEST_MANIFEST.json']=base['ENTITY_FIRE_FADE_TEST_MANIFEST.json']
+          clean['README_RU.md']=report.encode()
+          clean['CHANGELOG_RU.md']=(report+'\n'+base['CHANGELOG_RU.md'].decode()).encode()
+          clean['ENTITY_FIRE_FADE_TEST_MANIFEST.json']=(json.dumps(manifest,indent=2)+'\n').encode()
+          clean['SHA256SUMS.txt']=checksum_index(clean)
+          write_zip(out/(name+'.zip'),clean,root=name)
+          (out/'ENTITY_FIRE_FADE_TEST_MANIFEST.json').write_bytes(clean['ENTITY_FIRE_FADE_TEST_MANIFEST.json'])
+          (out/'ENTITY_FIRE_FADE_REPORT.md').write_text(report)
+          (out/'SHA256SUMS.txt').write_bytes(checksum_index({p.name:p.read_bytes() for p in out.iterdir()}))
+          print('PASS: one modified client DLL, 29 unchanged runtime files')
+          DW_FILE
+          python3 -B apply-fire-v3.py
+          cc -std=c99 -Wall -Wextra -Werror -O2 test-fire-v3.c -lm -o test-fire-v3
+          ./test-fire-v3
+      - name: Install Win64 toolchain
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -y --no-install-recommends install gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 build-essential jq
+      - name: Compile Win64 game modules with pinned production flags
+        run: |
+          mkdir logs
+          make -C source/SP -j4 release VERSION=1.51d-SP_DarkWolf-Lamp-Control-V12-Exact-Visible \
+            PLATFORM=mingw32 ARCH=x86_64 BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 \
+            BUILD_GAME_QVM=0 BUILD_BASEGAME=1 BUILD_RENDERER_REND2=1 USE_RENDERER_DLOPEN=1 \
+            CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix \
+            WINDRES=x86_64-w64-mingw32-windres > logs/win64.log 2>&1 \
+            || { tail -150 logs/win64.log; exit 1; }
+          find source/SP/build/release-mingw32-x86_64 -type f \( -name cgame_sp_x64.dll -o -name qagame_sp_x64.dll -o -name renderer_sp_rend2_x64.dll \) -exec x86_64-w64-mingw32-strip --strip-debug {} +
+      - name: Verify single changed client DLL and package runtime
+        run: |
+          python3 -B package-fire-fade.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Entity_Fire_Fade_V3_Test
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: Entity_Fire_Fade_Build_Log
+          path: logs/win64.log
+          if-no-files-found: ignore
+      - name: Publish one separate test release
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --title 'DarkWolf Rend2 — Entity Fire Smooth Fade V3 (Win64)' --notes 'Visual fade correction for burning characters. V2 renderer, server and executable preserved. Automated checks and Windows build required; in-game acceptance pending.' dist/*
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name==$tag) | .id')"
+          test -n "$id"
+          api="repos/$GITHUB_REPOSITORY/releases/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha and (.assets|length)==5'
+          for f in dist/*; do
+            expected="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            gh api "$api" | jq -e --arg n "$(basename "$f")" --arg d "$expected" 'any(.assets[]; .name==$n and .digest==$d and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
