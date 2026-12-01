@@ -8,7 +8,7 @@ using System.Text.RegularExpressions;
 using System.Security.Cryptography;
 
 public static class DarkWolfWaterV1 {
-    const string Overlay = "zzzzzzzzzzzz_dw_water_v1.pk3";
+    const string Overlay = "~zzzz_darkwolf_water_v1.pk3";
     const string Marker = "darkwolf_water_v1/ownership.txt";
     const string Prefix = "textures/liquids/";
     static readonly string[] Targets = {Prefix+"lake_m01", Prefix+"river_m01", Prefix+"water_dam"};
@@ -23,7 +23,12 @@ public static class DarkWolfWaterV1 {
     }
     static void Require(bool ok, string why) { if (!ok) throw new InvalidDataException(why); }
     static string Norm(string s) { return s.Replace('\\','/').ToLowerInvariant(); }
-    static string Key(string s) { s=s.ToLowerInvariant(); return s.StartsWith("sp_")?"zz"+s.Substring(2):s; }
+    // FS_PathCmp uppercases ASCII before comparing; '_' sorts AFTER 'Z'.
+    // A tilde sorts after both, avoiding the usual zzz_ mod priority trap.
+    static string Key(string s) {
+        if(s.StartsWith("sp_",StringComparison.Ordinal))s="zz"+s.Substring(2);
+        return new string(s.Select(ch=>ch>='a'&&ch<='z'?(char)(ch-'a'+'A'):ch).ToArray());
+    }
     static string Hash(byte[] a) { using(var sha=SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(a)).Replace("-","").ToLowerInvariant(); }
     static string[] Tokens(string text) { return Token.Matches(text).Cast<Match>().Where(m=>!m.Value.StartsWith("//")&&!m.Value.StartsWith("/*")).Select(m=>m.Value.ToLowerInvariant()).ToArray(); }
     static string Canon(string text) { return String.Join(" ",Tokens(text)); }
@@ -47,7 +52,7 @@ public static class DarkWolfWaterV1 {
             if(Directory.Exists(texDir))
                 foreach(string f in Directory.GetFiles(texDir,"*",SearchOption.AllDirectories))
                     images.Add("textures/"+Norm(f.Substring(texDir.Length+1)));
-            foreach(string p in Directory.GetFiles(root,"*").Where(p=>p.EndsWith(".pk3",StringComparison.OrdinalIgnoreCase)&&!Path.GetFileName(p).StartsWith("mp_",StringComparison.OrdinalIgnoreCase)&&!Path.GetFileName(p).Equals(Overlay,StringComparison.OrdinalIgnoreCase)).OrderBy(p=>Key(Path.GetFileName(p)),StringComparer.OrdinalIgnoreCase)) {
+            foreach(string p in Directory.GetFiles(root,"*").Where(p=>p.EndsWith(".pk3",StringComparison.OrdinalIgnoreCase)&&!Path.GetFileName(p).StartsWith("mp_",StringComparison.OrdinalIgnoreCase)&&!Path.GetFileName(p).Equals(Overlay,StringComparison.OrdinalIgnoreCase)).OrderBy(p=>Key(Path.GetFileName(p)),StringComparer.Ordinal)) {
                 using(var z=ZipFile.OpenRead(p)){
                     foreach(var e in z.Entries) {
                         string n=Norm(e.FullName);
@@ -187,7 +192,7 @@ public static class DarkWolfWaterV1 {
             Require(!Directory.GetFiles(root,"*").Any(p=>p.EndsWith(".pk3.pending",StringComparison.OrdinalIgnoreCase)),"Pending texture pack; launch/exit protected base first");
         }
         foreach(string p in Directory.GetFiles(homeMain,"*").Where(x=>x.EndsWith(".pk3",StringComparison.OrdinalIgnoreCase)&&!Path.GetFileName(x).StartsWith("mp_",StringComparison.OrdinalIgnoreCase)))
-            Require(StringComparer.OrdinalIgnoreCase.Compare(Key(Path.GetFileName(p)),Key(Overlay))<=0,"Higher priority home pak detected: "+Path.GetFileName(p));
+            Require(StringComparer.Ordinal.Compare(Key(Path.GetFileName(p)),Key(Overlay))<=0,"Higher priority home pak detected: "+Path.GetFileName(p));
         HashSet<string> images;
         var files=Scan(new[]{baseMain,homeMain},out images);
         var materials=Effective(files);
