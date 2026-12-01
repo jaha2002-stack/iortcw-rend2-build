@@ -1,0 +1,143 @@
+name: DarkWolf Explosive Coverage V1.1 Clean Production
+on:
+  push:
+    branches: [release/dw-explosive-coverage-v1-1-clean-production-20261201]
+    paths: ['.github/workflows/DW_EXPLOSIVE_COVERAGE_V1_1_CLEAN_PRODUCTION.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/release/dw-explosive-coverage-v1-1-clean-production-20261201'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: darkwolf-explosive-coverage-v1-1-clean-production-20261201
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify accepted V1.1 artifact and previous production
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          gh api "$api/actions/runs/46624632351" | jq -e '.status=="completed" and .conclusion=="success" and .head_sha=="df25c9d4e75b06b167fffdcdbfd0f0983c49491f"'
+          gh api "$api/actions/runs/46624632351/artifacts" | jq -e 'any(.artifacts[]; .id==15473323697 and .digest=="sha256:2b7cb865f05da68aebe808f200b5c5ce1b26f86925760ce8032d8602fe4928fb" and (.expired|not))'
+          gh api "$api/actions/runs/46607367037" | jq -e '.conclusion=="success" and .head_sha=="83d581ba3c0aa25698e7f33a342e23b7e1660d70"'
+          mkdir accepted artifact incoming source
+          gh release download dw-explosive-dlight-coverage-v1-1-test-46624632351 -R "$GITHUB_REPOSITORY" -D accepted
+          gh run download 46624632351 -R "$GITHUB_REPOSITORY" -n DarkWolf_Rend2_Explosive_Dynamic_Light_Coverage_V1_1_Test -D artifact
+          diff -qr accepted artifact
+          (cd accepted && sha256sum -c SHA256SUMS.txt)
+          cat <<'SUMS' | sha256sum -c
+          b5a283bfc82474d1db25c5a70a727e8ebb4086579b9210be8da1e784eab1f5ef  accepted/DarkWolf_Rend2_Explosive_Dynamic_Light_Coverage_V1_1_Test_Win64.zip
+          ede3f17beb36798ec96284dae0a1570ff77628789018dab84b5f423cf194d5b9  accepted/DarkWolf_Rend2_Explosive_Dynamic_Light_Coverage_V1_1_Exact_Source.tar.gz
+          ddd421fc642db9293c40dfdd81be2be17bf0f73f34a068da3105161a40188a3f  accepted/EXPLOSIVE_COVERAGE_TEST_MANIFEST.json
+          SUMS
+          curl -fLsS --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/darkwolf-flamestream-v2-clean-production-20261201/DarkWolf_Rend2_Flamestream_Smooth_Fade_V2_Clean_Production_Win64.zip" -o incoming/base.zip
+          echo 'ca041739cbb34d37751c4235e55d77badef66b0da864bcaef11b35dcee5db479  incoming/base.zip' | sha256sum -c
+          tar xzf accepted/DarkWolf_Rend2_Explosive_Dynamic_Light_Coverage_V1_1_Exact_Source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+      - name: Finalize metadata and prove byte-identical runtime (no compilation)
+        run: |
+          python3 -B - <<'PY'
+          import os,json,sys,shutil
+          from pathlib import Path
+          sys.path.insert(0,'integration/localvol-production')
+          from prepare import digest,unpack,checksum_index,write_zip,RUNTIME_SUFFIXES,VOLUMETRIC_SHADERS
+          test_path=Path('accepted/DarkWolf_Rend2_Explosive_Dynamic_Light_Coverage_V1_1_Test_Win64.zip')
+          source_path=Path('accepted/DarkWolf_Rend2_Explosive_Dynamic_Light_Coverage_V1_1_Exact_Source.tar.gz')
+          test=unpack(test_path)
+          base=unpack(Path('incoming/base.zip'))
+          for files in (test,base):
+              assert files['SHA256SUMS.txt']==checksum_index({n:d for n,d in files.items() if n!='SHA256SUMS.txt'})
+          assert test['EXPLOSIVE_COVERAGE_TEST_MANIFEST.json']==Path('accepted/EXPLOSIVE_COVERAGE_TEST_MANIFEST.json').read_bytes()
+          m=json.loads(test['EXPLOSIVE_COVERAGE_TEST_MANIFEST.json'])
+          b=json.loads(base['PRODUCTION_MANIFEST.json'])
+          assert m['status']=='EXPLOSIVE_DLIGHT_COVERAGE_V1_1_TEST' and m['build_run']==46624632351
+          assert m['build_commit']=='df25c9d4e75b06b167fffdcdbfd0f0983c49491f'
+          assert m['base_run']==46607367037 and m['base_commit']==b['promotion_commit']
+          assert m['base_zip_sha256']==digest(Path('incoming/base.zip').read_bytes())
+          assert m['owner_tested_run']==46613124244 and m['policy_tests']=='PASS'
+          assert m['direct_identities']==29 and m['primary_scripted_identities']==16
+          assert set(m['changed_source_paths'])=={'SP/code/game/g_mover.c','SP/code/cgame/cg_event.c'}
+          runtime={n:d for n,d in test.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}
+          original={n:d for n,d in base.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}
+          hashes={n:digest(d) for n,d in runtime.items()}
+          assert len(runtime)==len(original)==30 and runtime.keys()==original.keys()
+          assert hashes=={**m['unchanged_runtime_sha256'],**m['changed_runtime_sha256']}
+          assert b['runtime_files_sha256']=={n:digest(d) for n,d in original.items()}
+          assert {n for n,d in runtime.items() if d!=original[n]}=={'Main/cgame_sp_x64.dll','Main/qagame_sp_x64.dll'}==set(m['changed_runtime_files'])
+          for n, info in m['binary_and_import_audit'].items():
+              assert hashes[n]==info['sha256']
+          src=Path('source')
+          index=(src/'SOURCE_SHA256SUMS.txt').read_bytes()
+          assert digest(index)==m['source_index_sha256'] and digest(source_path.read_bytes())==m['source_archive_sha256']
+          sources={p.relative_to(src).as_posix():p.read_bytes() for p in (src/'SP').rglob('*') if p.is_file()}
+          assert len(sources)==1700 and index==checksum_index(sources)
+          shaders={f'SP/code/rend2/glsl/{s}.glsl':digest(sources[f'SP/code/rend2/glsl/{s}.glsl']) for s in VOLUMETRIC_SHADERS}
+          assert shaders==b['embedded_shader_source_sha256']
+          assert b'DW_FlameStreamFade' in sources['SP/code/cgame/cg_flamethrower.c']
+          assert b'DW_BODY_FIRE_OVERLAY_V2' in sources['SP/code/cgame/cg_players.c']
+          assert 'SP/code/rend2/tr_gpu_flare_batch.inc' in sources
+          g=sources['SP/code/game/g_mover.c']
+          c=sources['SP/code/cgame/cg_event.c']
+          assert b'{"crypt1", "t456", {-800, -384, 102}, "z16effect"' not in g
+          assert b'{"baseout", "t528", {-2048, -576, 44}, "t128", 0x44574542}' in g
+          assert b'{"tram", "t18", {3046, -32, 717}, "*24", 0x44574547}' in g
+          assert b'case 0x44574542' in c and b'blastOrigin[0] -= 64.0f' in c and b'blastOrigin[2] += 64.0f' in c
+          approval=['PASS — Crypt1 t456: дополнительный свет исключён; оригинальный эффект сохранён.',
+                    'PASS — Baseout t528: яркий динамический свет заметен.',
+                    'PASS — Baseout: плавное затухание, нет двойной вспышки.',
+                    'PASS — Нет новых фризов и снижения производительности.',
+                    'PASS — Газовые баллоны Tram работают корректно.']
+          report="# DarkWolf Rend2 — Explosive Dynamic Light Coverage V1.1 Clean Production\n\n"
+          report+="Владелец проекта подтвердил 16/16 PASS для V1 Run 46613124244 и 5/5 PASS для V1.1 Run 46624632351, поручил Promotion и закрытие направления.\n\n"
+          report+="\n".join(f"{i+1}. {x}" for i,x in enumerate(approval))+"\n\n"
+          report+="Охват: 29 предметов и 16 сценарных событий на 11 картах. Crypt1 t456 исключён; Baseout t528 использует один общий профиль DAMAGE. Остальные принятые события сохранены.\n\n"
+          report+="Promotion без перекомпиляции: все 30 runtime-файлов, все прочие файлы игрового пакета (кроме документации/манифестов) и точный архив исходников побайтно идентичны принятой V1.1. 28 runtime-файлов идентичны предыдущему Clean Production. Производительность и визуальная приёмка подтверждены владельцем; независимые GPU-тесты не выполнялись.\n\n"
+          report+="Предыдущий Clean Production Run 46607367037, V1 Run 46613124244 и V1.1 Run 46624632351 сохранены для отката. Направление закрыто.\n"
+          out=Path('dist');out.mkdir()
+          name='DarkWolf_Rend2_Explosive_Dynamic_Light_Coverage_V1_1_Clean_Production_Win64'
+          shutil.copyfile(source_path,out/source_path.name)
+          manifest={k:v for k,v in b.items() if k in ('accepted_optimizations','diagnostic_tools_included','diagnostic_code_retained_in_renderer','diagnostic_environment_cleared_by_launchers','launcher_mode','direct_exe_default_mode','fade_window')}
+          manifest.update({'status':'EXPLOSIVE_DLIGHT_COVERAGE_V1_1_CLEAN_PRODUCTION','promotion_run':int(os.environ['GITHUB_RUN_ID']),'promotion_commit':os.environ['GITHUB_SHA'],'tested_build_run':46624632351,'tested_build_commit':m['build_commit'],'tested_zip_sha256':digest(test_path.read_bytes()),'previous_production_run':46607367037,'previous_production_tag':'darkwolf-flamestream-v2-clean-production-20261201','rollback_test_run':46613124244,'rollback_test_tag':'dw-explosive-dlight-coverage-v1-test-46613124244','accepted_test_tag':'dw-explosive-dlight-coverage-v1-1-test-46624632351','promoted_visual_fix':'Explosive Dynamic Light Coverage V1.1','direct_identities':29,'primary_scripted_identities':16,'owner_acceptance_v1':'16/16 PASS, corrections requested','approval':approval,'owner_acceptance_v1_1':'5/5 PASS; explicit authorization to promote and close','performance':'PASS per owner tests; not independently benchmarked','runtime_recompiled':False,'runtime_files_byte_identical_to_accepted_v1_1':True,'runtime_files_sha256':hashes,'binary_and_import_audit':m['binary_and_import_audit'],'embedded_shader_source_sha256':shaders,'source_index_sha256':digest(index),'exact_renderer_source_sha256':digest(source_path.read_bytes()),'exact_renderer_source_asset':source_path.name,'exact_source_archive_sha256':digest(source_path.read_bytes()),'development_status':'CLOSED'})
+          clean={n:d for n,d in test.items() if n not in {'SHA256SUMS.txt','EXPLOSIVE_COVERAGE_TEST_MANIFEST.json','README_RU.md','CHANGELOG_RU.md'}}
+          clean['docs/EXPLOSIVE_COVERAGE_V1_1_ACCEPTED_TEST_MANIFEST.json']=test['EXPLOSIVE_COVERAGE_TEST_MANIFEST.json']
+          clean['README_RU.md']=report.encode()
+          clean['CHANGELOG_RU.md']=(report+'\n'+test['CHANGELOG_RU.md'].decode()).encode()
+          clean['PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md']=report.encode()
+          clean['PRODUCTION_MANIFEST.json']=(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n').encode()
+          clean['SHA256SUMS.txt']=checksum_index(clean)
+          write_zip(out/(name+'.zip'),clean,root=name)
+          final=unpack(out/(name+'.zip'))
+          assert final==clean
+          assert {n:d for n,d in final.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}==runtime
+          assert all(final[n]==d for n,d in test.items() if n not in {'SHA256SUMS.txt','EXPLOSIVE_COVERAGE_TEST_MANIFEST.json','README_RU.md','CHANGELOG_RU.md'})
+          assert digest((out/source_path.name).read_bytes())==digest(source_path.read_bytes())
+          (out/'PRODUCTION_MANIFEST.json').write_bytes(clean['PRODUCTION_MANIFEST.json'])
+          (out/'PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md').write_bytes(report.encode())
+          (out/'SHA256SUMS.txt').write_bytes(checksum_index({p.name:p.read_bytes() for p in out.iterdir()}))
+          print('PASS: 30 runtime files and exact source archive byte-identical to owner-accepted V1.1; no recompilation; previous production and both test releases retained.')
+          PY
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Explosive_Dynamic_Light_Coverage_V1_1_Clean_Production
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+      - name: Publish verified Clean Production
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title 'DarkWolf Rend2 — Explosive Dynamic Light Coverage V1.1 Clean Production (Win64)' --notes 'Owner accepted V1.1 Run 46624632351 (5/5 PASS after V1 16/16 PASS) and authorized closure. Exact promotion without compilation: all 30 runtime files and exact source archive unchanged. 29 props and 16 scripted events. Previous production and both test releases preserved.' dist/*
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name==$tag) | .id')"
+          test -n "$id"
+          api="repos/$GITHUB_REPOSITORY/releases/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha and (.assets|length)==5'
+          for f in dist/*; do
+            expected="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            gh api "$api" | jq -e --arg n "$(basename "$f")" --arg d "$expected" 'any(.assets[]; .name==$n and .digest==$d and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=false -f make_latest=true --jq .html_url
+          gh api "$api" | jq -e '.draft==false and .prerelease==false'
