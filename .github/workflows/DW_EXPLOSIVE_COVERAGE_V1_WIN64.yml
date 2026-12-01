@@ -1,0 +1,80 @@
+name: DarkWolf Explosive Dynamic Light Coverage V1 Win64
+on:
+  push:
+    branches: [feature/dw-explosive-dlight-coverage-v1]
+    paths: ['.github/workflows/DW_EXPLOSIVE_COVERAGE_V1_WIN64.yml', 'integration/explosive-coverage/**']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  build:
+    if: github.ref == 'refs/heads/feature/dw-explosive-dlight-coverage-v1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-explosive-dlight-coverage-v1-test-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify protected Run 46607367037
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/46607367037" | jq -e '.conclusion=="success" and .head_sha=="83d581ba3c0aa25698e7f33a342e23b7e1660d70"'
+          mkdir incoming source
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/darkwolf-flamestream-v2-clean-production-20261201"
+          curl -fLsS --retry 3 "$base/DarkWolf_Rend2_Flamestream_Smooth_Fade_V2_Clean_Production_Win64.zip" -o incoming/base.zip
+          curl -fLsS --retry 3 "$base/DarkWolf_Rend2_Flamestream_Smooth_Fade_V2_Exact_Source.tar.gz" -o incoming/source.tar.gz
+          cat <<'SUMS' | sha256sum -c
+          ca041739cbb34d37751c4235e55d77badef66b0da864bcaef11b35dcee5db479  incoming/base.zip
+          d626aafb687fac515c26a3f5d2a079de80049e6bb0d26c1638e6e299cb3894af  incoming/source.tar.gz
+          SUMS
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+      - name: Apply exact event coverage and run native policy tests
+        run: |
+          python3 -B integration/explosive-coverage/apply.py
+          git diff --exit-code
+      - name: Install pinned-platform Win64 toolchain
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -y --no-install-recommends install gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 build-essential jq
+      - name: Compile game modules with production build flags
+        run: |
+          mkdir logs
+          make -C source/SP -j4 release VERSION=1.51d-SP_DarkWolf-Lamp-Control-V12-Exact-Visible \
+            PLATFORM=mingw32 ARCH=x86_64 BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 \
+            BUILD_GAME_QVM=0 BUILD_BASEGAME=1 BUILD_RENDERER_REND2=1 USE_RENDERER_DLOPEN=1 \
+            CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix \
+            WINDRES=x86_64-w64-mingw32-windres > logs/win64.log 2>&1 \
+            || { tail -150 logs/win64.log; exit 1; }
+          find source/SP/build/release-mingw32-x86_64 -type f \( -name cgame_sp_x64.dll -o -name qagame_sp_x64.dll \) -exec x86_64-w64-mingw32-strip --strip-debug {} +
+      - name: Verify source and binary scope and package
+        run: |
+          python3 -B integration/explosive-coverage/package.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Explosive_Dynamic_Light_Coverage_V1_Test
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: Explosive_Coverage_Build_Log
+          path: logs/win64.log
+          if-no-files-found: ignore
+      - name: Publish separate test prerelease only
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --title 'DarkWolf Rend2 — Explosive Dynamic Light Coverage V1 TEST (Win64)' --notes 'Base: protected Run 46607367037. 29 direct and 17 scripted primary identities. Only game and cgame DLLs changed. Visual acceptance and FPS pending. No promotion.' dist/*
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name==$tag) | .id')"
+          test -n "$id"
+          api="repos/$GITHUB_REPOSITORY/releases/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha and (.assets|length)==5'
+          for f in dist/*; do
+            expected="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            gh api "$api" | jq -e --arg n "$(basename "$f")" --arg d "$expected" 'any(.assets[]; .name==$n and .digest==$d and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
