@@ -142,21 +142,25 @@ public static class DarkWolfWaterV1 {
         var stages=new List<string>();
         if(m.Name==Targets[0]){
             // Exact reference ripple composition, with slower movement for the lake.
+            // Forest UVs repeat per 512 world units vs 128 in Factory: scale x4.
             Require(m.Stages.Count==4,"Unexpected lake stage count");
-            stages.Add(Scroll(r[0],"-.018",".001"));
-            stages.Add(Scroll(r[1],".009","-.001"));
-            stages.Add(Scroll(r[2],".001",".009"));
+            stages.Add(Scale(Scroll(r[0],"-.018",".001"),"2","2"));
+            stages.Add(Scale(Scroll(r[1],".009","-.001"),"2","2"));
+            stages.Add(Scale(Scroll(r[2],".001",".009"),"1","2"));
         }else if(m.Name==Targets[1]){
             Require(m.Stages.Count==3,"Unexpected river stage count");
             // Two animated ripple layers in the authored +s/-t flow direction.
             // Preserve the original number of authored stages.
-            stages.Add(Scroll(r[0],".035","-.012"));
-            stages.Add(Scroll(r[1],".0175","-.006"));
+            stages.Add(Scale(Scroll(r[0],".035","-.012"),"2","2"));
+            stages.Add(Scale(Scroll(r[1],".0175","-.006"),"2","2"));
         }else{
             Require(m.Stages.Count==2,"Unexpected Dam stage count");
             // One ripple stage plus original lightmap: no additional authored pass.
-            // Slightly tighter ripple than the reference; original -t flow.
-            string stage=Scale(Scroll(r[0],".001","-.025"),".65",".65");
+            // BSP top plane has 256 world units per S repeat and 2560 per T repeat.
+            // Reference uses 128 units per repeat, so compensate x2/x20 before
+            // applying the 0.65 reference-scale variant. This also preserves
+            // continuous coordinates down the adjacent sloped/vertical faces.
+            string stage=Scale(Scroll(r[0],".001","-.025"),"1.3","13");
             // Dam originally lacks explicit fog-on stages; retain its local fog policy.
             if(!m.Stages.Any(x=>Contains(x,"fog on")))stage=Regex.Replace(stage,@"(?im)^[ \t]*fog[ \t]+on[ \t]*\r?\n","");
             stages.Add(stage);
