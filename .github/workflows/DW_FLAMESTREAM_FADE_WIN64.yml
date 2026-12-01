@@ -1,0 +1,280 @@
+name: DarkWolf Flamestream Smooth Fade Win64
+on:
+  push:
+    branches: [fix/dw-flamestream-visual-fade-20261201]
+    paths: ['.github/workflows/DW_FLAMESTREAM_FADE_WIN64.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-flamestream-smooth-fade-test-20261201
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify exact accepted Clean Production source and runtime
+        run: |
+          mkdir incoming source
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/darkwolf-entity-fire-fade-v3-clean-production-20261201"
+          curl -fLsS --retry 3 "$base/DarkWolf_Rend2_Entity_Fire_Fade_V3_Clean_Production_Win64.zip" -o incoming/base.zip
+          curl -fLsS --retry 3 "$base/DarkWolf_Rend2_Entity_Fire_Fade_V3_Exact_Source.tar.gz" -o incoming/source.tar.gz
+          cat <<'SUMS' | sha256sum -c
+          82b6a0bb2c88c7500a17e13773948ba683d313f4dba0bc37a4f3dfa667d0564d  incoming/base.zip
+          f43cbe2d842e76baf3bce5a4da418098e9fb9c1549d2fe0f900e01eb22d67487  incoming/source.tar.gz
+          SUMS
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+      - name: Apply visual fade and test actual curve
+        run: |
+          cat > dw_flamestream_fade.h <<'DW_FILE'
+          #ifndef DW_FLAMESTREAM_FADE_H
+          #define DW_FLAMESTREAM_FADE_H
+          /* Visual envelope only: never change the lifetime or simulation of a chunk. */
+          static inline float DW_FlameStreamFade(int now,int start,int end)
+          {
+              double life=(double)end-(double)start;
+              double left=(double)end-(double)now;
+              double window;
+              float x;
+              if(life<=0.0 || left<=0.0) return 0.0f;
+              /* Last 60% of existing lifetime, at most 450 ms. */
+              window=life*0.6;
+              if(window>450.0) window=450.0;
+              if(left>=window) return 1.0f;
+              x=(float)(left/window);
+              return x*x*(3.0f-2.0f*x);
+          }
+          #endif
+          DW_FILE
+          cat > apply-flamestream.py <<'DW_FILE'
+          from pathlib import Path
+          root=Path('source/SP/code')
+          def edit(name,pairs):
+              p=root/name
+              s=p.read_bytes().decode('latin-1')
+              for a,b in pairs:
+                  assert s.count(a)==1,(name,a,s.count(a))
+                  s=s.replace(a,b,1)
+              p.write_bytes(s.encode('latin-1'))
+          (root/'cgame/dw_flamestream_fade.h').write_bytes(Path('dw_flamestream_fade.h').read_bytes())
+          edit('cgame/cg_flamethrower.c',[
+          ('#include "cg_local.h"','#include "cg_local.h"\n#include "dw_flamestream_fade.h"'),
+          ('''	alphaChar = ( unsigned char )( 255.0 * alpha );''','''	// DW_FLAMESTREAM_FADE: all visible orange sprites, including stopped
+          	// chunks, approach neutral black before their original expiry.
+          	// Damage checking above and the negative-alpha sentinel are unchanged.
+          	alpha = Com_Clamp(0.0f, 1.0f, alpha);
+          	{
+          		float tail = DW_FlameStreamFade(cg.time, f->timeStart, f->timeEnd);
+          		if (alpha > tail) alpha = tail;
+          	}
+          	alphaChar = ( unsigned char )( 255.0 * alpha );
+          	if (!alphaChar) return;'''),
+          ('''	float lastFuelAlpha;
+          
+          	isClientFlame =''','''	float lastFuelAlpha;
+          	float streamFade;
+          
+          	// The newest remaining chunk determines the orange light tail.
+          	// While spawning new chunks, its remaining life keeps this at 1.
+          	// Pilot/nozzle chains do not use the orange envelope.
+          	streamFade = fHead->ignitionOnly ? 1.0f :
+          		DW_FlameStreamFade(cg.time, fHead->timeStart, fHead->timeEnd);
+          
+          	isClientFlame ='''),
+          ('''	VectorScale( lightOrg, 1.0 / lightFlameCount, lightOrg );''','''	if (lightFlameCount <= 0.0f) return;
+          	VectorScale( lightOrg, 1.0 / lightFlameCount, lightOrg );'''),
+          ('''			CG_AddEffectLightToScene( selectedFireLightOrigin, 90 + lightSize,
+          				0.94f * alpha, 0.57f * alpha, 0.20f * alpha, 0,
+          				CG_EFFECTLIGHT_FIRE );''','''			// Apply the envelope AFTER the original minimum radius and pulse.
+          			// As in accepted body-fire V3, radius squared and RGB both fade.
+          			if (streamFade > 0.0f) {
+          				CG_AddEffectLightToScene( selectedFireLightOrigin,
+          					(90 + lightSize) * sqrtf(streamFade),
+          					0.94f * alpha * streamFade, 0.57f * alpha * streamFade,
+          					0.20f * alpha * streamFade, 0, CG_EFFECTLIGHT_FIRE );
+          			}''')
+          ])
+          # Stock numbered orange flame materials use ONE, ONE_MINUS_SRC_COLOR.
+          # Their implicit identity RGB ignores the sprite's vertex fade. Scope this
+          # material correction to numbered 1..45 names and the exact screen blend,
+          # before vertex attribute selection/collapse. Authored nonidentity stages,
+          # nozzle materials, body fire, smoke and all other shaders are untouched.
+          edit('rend2/tr_shader.c',[
+          ('''static shader_t *FinishShader( void ) {''','''static qboolean DW_IsOrangeFlameSprite(const char *name) {
+          	const char *p;
+          	int number = 0, digits = 0;
+          	if (!name || Q_stricmpn(name, "flamethrowerFire", 16)) return qfalse;
+          	p = name + 16;
+          	while (*p >= '0' && *p <= '9' && digits < 2) {
+          		number = number * 10 + (*p++ - '0');
+          		digits++;
+          	}
+          	return (digits > 0 && !*p && number >= 1 && number <= 45) ? qtrue : qfalse;
+          }
+          
+          static shader_t *FinishShader( void ) {'''),
+          ('''		// default texture coordinate generation
+          		//
+          		if ( pStage->bundle[0].isLightmap ) {''','''		// default texture coordinate generation
+          		//
+          		// DW_FLAMESTREAM_FADE: screen blend is neutral only when source RGB
+          		// tends to black. Consume the sprite vertex color instead of ignoring it.
+          		if (DW_IsOrangeFlameSprite(shader.name) &&
+          			(pStage->stateBits & GLS_SRCBLEND_BITS) == GLS_SRCBLEND_ONE &&
+          			(pStage->stateBits & GLS_DSTBLEND_BITS) == GLS_DSTBLEND_ONE_MINUS_SRC_COLOR &&
+          			!(pStage->stateBits & GLS_ATEST_BITS) &&
+          			(pStage->rgbGen == CGEN_IDENTITY || pStage->rgbGen == CGEN_IDENTITY_LIGHTING)) {
+          			pStage->rgbGen = CGEN_VERTEX;
+          		}
+          		if ( pStage->bundle[0].isLightmap ) {''')
+          ])
+          # Audit no simulation, weapon, existing entity-fire, or unrelated renderer
+          # edits: packaging separately compares the full exact source index.
+          s=(root/'cgame/cg_flamethrower.c').read_text(encoding='latin-1')
+          assert s.index('CG_FlameDamage( f->ownerCent, f->org, f->size );',s.index('void CG_AddFlameSpriteToScene')) < s.index('if (!alphaChar) return;')
+          assert 'if ( fHead->ignitionOnly )' in s and 'CG_AddEffectLightToScene( lightOrg, 90 + lightSize, 0, 0, alpha * 0.5, 0,' in s
+          assert 'DW_BODY_FIRE_OVERLAY_V2' in (root/'rend2/tr_backend.c').read_text(encoding='latin-1')
+          assert '* sqrtf(fireFade)' in (root/'cgame/cg_ents.c').read_text(encoding='latin-1')
+          assert (root/'rend2/tr_gpu_flare_batch.inc').is_file()
+          print('PASS: visual lifetime envelope, exact numbered orange sprite RGB contract, unchanged blue pilot and accepted body-fire path')
+          DW_FILE
+          cat > test-flamestream.c <<'DW_FILE'
+          #include <assert.h>
+          #include <math.h>
+          #include <stdio.h>
+          #include "dw_flamestream_fade.h"
+          int main(void) {
+              for(int life=100;life<=1600;life+=25) {
+                  float previous=1.0f;
+                  assert(DW_FlameStreamFade(1000,1000,1000+life)==1.0f);
+                  for(int t=1000;t<=1000+life;t++) {
+                      float f=DW_FlameStreamFade(t,1000,1000+life);
+                      float r=590.0f*sqrtf(f);
+                      assert(f>=0.0f && f<=1.0f && f<=previous);
+                      assert(fabsf(r*r/(590.0f*590.0f)-f)<0.000002f);
+                      previous=f;
+                  }
+                  assert(previous==0.0f);
+                  assert(DW_FlameStreamFade(1001+life,1000,1000+life)==0.0f);
+              }
+              assert(DW_FlameStreamFade(1000,1000,1000)==0.0f);
+              /* Screen blend output s + d*(1-s) tends to unmodified d. */
+              assert(DW_FlameStreamFade(1800,1000,1800)==0.0f);
+              puts("PASS: full-strength, monotonic, finite, zero endpoint, radius-squared continuity across actual lifetimes");
+              return 0;
+          }
+          DW_FILE
+          cat > package-fire-fade.py <<'DW_FILE'
+          import os,json,sys
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          sys.path.insert(0,'integration/localvol-production')
+          from prepare import digest,unpack,checksum_index,inspect_configs,inspect_binaries,write_zip,write_source_archive,RUNTIME_SUFFIXES,VOLUMETRIC_SHADERS
+          base=unpack(Path('incoming/base.zip'))
+          assert base['SHA256SUMS.txt']==checksum_index({n:d for n,d in base.items() if n!='SHA256SUMS.txt'})
+          m=json.loads(base['PRODUCTION_MANIFEST.json'])
+          assert m['promotion_run']==46601094870 and m['tested_build_run']==46598501587
+          src=Path('source')
+          index=(src/'SOURCE_SHA256SUMS.txt').read_bytes()
+          assert digest(index)==m['source_index_sha256']
+          prior={n:h for h,n in (l.split('  ',1) for l in index.decode().splitlines())}
+          sources={p.relative_to(src).as_posix():p.read_bytes() for p in (src/'SP').rglob('*') if p.is_file() and 'build' not in p.relative_to(src/'SP').parts}
+          changed={n for n,d in sources.items() if n not in prior or digest(d)!=prior[n]}
+          assert prior.keys()<=sources.keys()
+          assert changed=={'SP/code/cgame/cg_flamethrower.c','SP/code/cgame/dw_flamestream_fade.h','SP/code/rend2/tr_shader.c'},changed
+          runtime={n:d for n,d in base.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}
+          assert len(runtime)==30 and {n:digest(d) for n,d in runtime.items()}==m['runtime_files_sha256']
+          build=src/'SP/build/release-mingw32-x86_64'
+          modules={'Main/cgame_sp_x64.dll','renderer_sp_rend2_x64.dll'}
+          for n in modules:
+              candidates=list(build.rglob(Path(n).name))
+              assert len(candidates)==1,(n,candidates)
+              runtime[n]=candidates[0].read_bytes()
+          assert {n for n,d in runtime.items() if d!=base[n]}==modules
+          inspect_configs(runtime)
+          expected=m['binary_and_import_audit']
+          for n in modules: expected[n]['sha256']=digest(runtime[n])
+          with TemporaryDirectory() as tmp:
+              audit=inspect_binaries(Path(tmp),runtime,{'architecture_and_imports':expected})
+          renderer=runtime['renderer_sp_rend2_x64.dll']
+          assert b'r_flareGpuVisibility' in renderer and b'flare_batch_dispatches' in renderer
+          for shader in VOLUMETRIC_SHADERS:
+              n=f'SP/code/rend2/glsl/{shader}.glsl'
+              assert digest(sources[n])==prior[n]
+              assert b''.join(l.rstrip()+b'\n' for l in sources[n].splitlines()) in renderer
+          out=Path('dist');out.mkdir(exist_ok=True)
+          name='DarkWolf_Rend2_Flamestream_Smooth_Fade_Test_Win64'
+          source_name='DarkWolf_Rend2_Flamestream_Smooth_Fade_Exact_Source'
+          source_file=out/(source_name+'.tar.gz')
+          new_index=checksum_index(sources)
+          extra={p.relative_to(src).as_posix():p.read_bytes() for p in (src/'integration').rglob('*') if p.is_file()}
+          for n in ('apply-flamestream.py','test-flamestream.c','dw_flamestream_fade.h'):
+              extra['integration/flamestream-fade/'+n]=Path(n).read_bytes()
+          write_source_archive(source_file,{**sources,**extra,'SOURCE_SHA256SUMS.txt':new_index},root=source_name)
+          report="""# DarkWolf Rend2 — Flamestream Smooth Fade
+          Exact production Run 46601094870. Orange sprite intensity now follows a smoothstep envelope during the final 60% of each existing chunk lifetime, capped at 450 ms. Existing sprite alpha is clamped to that envelope, including stationary chunks. Only identity RGB stages of numbered flamethrowerFire1..45 with exact screen blend consume vertex RGB; blue nozzle, other material stages and GLSL unchanged. This may visibly dim aging sprites compared to stock materials that previously ignored vertex color. The aggregate orange light uses the newest surviving chunk's remaining life, scales original radius by sqrt(fade) and RGB by fade after the minimum radius/pulse. Full-strength light values and both origin modes are preserved. No extra lights, particles, time extensions, changes to simulation/damage or additional passes. Blue ignition flame unchanged. Accepted entity-fire V3 code, all previous optimizations, engine, server DLL and 28 other runtime files preserved; only client and renderer DLL replaced. Automated tests prove curve properties and source scope, not gameplay image equivalence or FPS. Visual acceptance pending; original game assets supplied by user.
+          """
+          manifest={'status':'FLAMESTREAM_SMOOTH_FADE_TEST','build_run':int(os.environ['GITHUB_RUN_ID']),'build_commit':os.environ['GITHUB_SHA'],'base_run':46601094870,'base_commit':m['promotion_commit'],'base_zip_sha256':digest(Path('incoming/base.zip').read_bytes()),'changed_source_paths':sorted(changed),'changed_runtime_files':sorted(modules),'unchanged_runtime_sha256':{n:digest(d) for n,d in runtime.items() if n not in modules},'changed_runtime_sha256':{n:digest(runtime[n]) for n in modules},'binary_and_import_audit':audit,'fade_window':'min(450ms, 60% of actual chunk lifetime)','unit_tests':'PASS','visual_acceptance':'pending','source_index_sha256':digest(new_index),'source_archive_sha256':digest(source_file.read_bytes())}
+          clean={n:d for n,d in base.items() if n not in {'SHA256SUMS.txt','PRODUCTION_MANIFEST.json','README_RU.md','CHANGELOG_RU.md','PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md'}}
+          clean.update(runtime)
+          clean['docs/ENTITY_FIRE_V3_BASE_PRODUCTION_MANIFEST.json']=base['PRODUCTION_MANIFEST.json']
+          clean['README_RU.md']=report.encode()
+          clean['CHANGELOG_RU.md']=(report+'\n'+base['CHANGELOG_RU.md'].decode()).encode()
+          clean['FLAMESTREAM_FADE_TEST_MANIFEST.json']=(json.dumps(manifest,indent=2)+'\n').encode()
+          clean['SHA256SUMS.txt']=checksum_index(clean)
+          write_zip(out/(name+'.zip'),clean,root=name)
+          (out/'FLAMESTREAM_FADE_TEST_MANIFEST.json').write_bytes(clean['FLAMESTREAM_FADE_TEST_MANIFEST.json'])
+          (out/'FLAMESTREAM_FADE_REPORT.md').write_text(report)
+          (out/'SHA256SUMS.txt').write_bytes(checksum_index({p.name:p.read_bytes() for p in out.iterdir()}))
+          print('PASS: 2 modified DLLs, 28 unchanged runtime files; exact source archived.')
+          DW_FILE
+          python3 -B apply-flamestream.py
+          cc -std=c99 -Wall -Wextra -Werror -O2 test-flamestream.c -lm -o test-flamestream
+          ./test-flamestream
+      - name: Install Win64 toolchain
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -y --no-install-recommends install gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 build-essential jq
+      - name: Compile Win64 game modules with pinned production flags
+        run: |
+          mkdir logs
+          make -C source/SP -j4 release VERSION=1.51d-SP_DarkWolf-Lamp-Control-V12-Exact-Visible \
+            PLATFORM=mingw32 ARCH=x86_64 BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 \
+            BUILD_GAME_QVM=0 BUILD_BASEGAME=1 BUILD_RENDERER_REND2=1 USE_RENDERER_DLOPEN=1 \
+            CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix \
+            WINDRES=x86_64-w64-mingw32-windres > logs/win64.log 2>&1 \
+            || { tail -150 logs/win64.log; exit 1; }
+          find source/SP/build/release-mingw32-x86_64 -type f \( -name cgame_sp_x64.dll -o -name qagame_sp_x64.dll -o -name renderer_sp_rend2_x64.dll \) -exec x86_64-w64-mingw32-strip --strip-debug {} +
+      - name: Verify narrow source and binary changes
+        run: |
+          python3 -B package-fire-fade.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Flamestream_Smooth_Fade_Test
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: Entity_Fire_Fade_Build_Log
+          path: logs/win64.log
+          if-no-files-found: ignore
+      - name: Publish one separate test release
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --title 'DarkWolf Rend2 — Flamestream Smooth Fade (Win64)' --notes 'Visual-only orange stream and dynamic-light extinction on Run 46601094870. Blue pilot and accepted body-fire V3 preserved. Two DLLs replaced. Automatic checks passed; in-game acceptance pending.' dist/*
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name==$tag) | .id')"
+          test -n "$id"
+          api="repos/$GITHUB_REPOSITORY/releases/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha and (.assets|length)==5'
+          for f in dist/*; do
+            expected="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            gh api "$api" | jq -e --arg n "$(basename "$f")" --arg d "$expected" 'any(.assets[]; .name==$n and .digest==$d and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
