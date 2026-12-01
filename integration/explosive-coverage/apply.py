@@ -35,9 +35,8 @@ tram t19 2736 276 946 *21 R
 tram t18 3046 -32 717 *24 G
 tram t20 3492 1492 1296 *22 R
 baseout t492 638 2818 146 t497 S
-baseout t528 -2048 -576 44 t128 S
+baseout t528 -2048 -576 44 t128 B
 baseout t115 98 2352 546 radarsmoke1 S
-crypt1 t456 -800 -384 102 z16effect S
 dam vent_explode -330 1718 2694 nowexplodevent S
 dam t741 -2178 -2450 1158 explode_tank2 D
 dam t636 -1634 -2410 1078 t641 D
@@ -51,9 +50,9 @@ sfm t103 1410 -1056 -44 tankfire1 S
 sfm t101 -558 1378 -106 blowdoor D
 sfm t123 -544 798 -120 tankfire2 S
 swf t70 2504 -416 526 t69 D"""
-MARKERS = {"G": "0x44574547", "R": "0x44574552", "S": "0x44574553", "D": "0x44574544"}
+MARKERS = {"G": "0x44574547", "R": "0x44574552", "S": "0x44574553", "D": "0x44574544", "B": "0x44574542"}
 rows = [r.split() for r in ROWS.splitlines()]
-assert len(rows) == 46
+assert len(rows) == 45
 assert sum(r[5].startswith("*") for r in rows) == 29
 assert len({tuple(r[:5]) for r in rows}) == len(rows)
 table = "\n".join(
@@ -134,6 +133,14 @@ c = replace_once(c,anchor,b"""    // DW_EXPLOSIVE_COVERAGE_V1: augment the origi
         case 0x44574553:
             CG_SpawnDarkWolfPropBlastDlight(origin,DARKWOLF_PROP_BLAST_PROFILE_SCRIPT_FIRE);
             break;
+        case 0x44574542: { /* Baseout t528 only: one shared flash for paired t527/t528. */
+            vec3_t blastOrigin;
+            VectorCopy(origin, blastOrigin);
+            blastOrigin[0] -= 64.0f;
+            blastOrigin[2] += 64.0f;
+            CG_SpawnDarkWolfPropBlastDlight(blastOrigin,DARKWOLF_PROP_BLAST_PROFILE_DAMAGE);
+            break;
+        }
         case 0x44574544:
             CG_SpawnDarkWolfPropBlastDlight(origin,DARKWOLF_PROP_BLAST_PROFILE_DAMAGE);
             break;
@@ -168,10 +175,41 @@ int main(void) {
         assert(!DW_ExplosiveEffectMarker(r->map,r->target,r->origin,2,cls,"*999","wrong",0));
         if(physical) assert(!DW_ExplosiveEffectMarker(r->map,r->target,r->origin,2,cls,model,target,20));
     }
-    puts("PASS: 46 positive identities; wrong map/origin/source, FIRE, rubble, damaging props and barrels excluded");
+    { const float crypt[3]={-800,-384,102}, baseout[3]={-2048,-576,44}, sibling[3]={-2176,-576,44};
+      assert(!DW_ExplosiveEffectMarker("crypt1","t456",crypt,2,"target_relay",NULL,"z16effect",0));
+      assert(DW_ExplosiveEffectMarker("baseout","t528",baseout,2,"target_relay",NULL,"t128",0)==0x44574542);
+      assert(!DW_ExplosiveEffectMarker("baseout","t527",sibling,2,"target_relay",NULL,"t128",0));
+    }
+    puts("PASS: 45 positive identities; wrong map/origin/source, FIRE, rubble, damaging props and barrels excluded");
     return 0;
 }
 """
 Path("test-explosive-coverage.c").write_text(test)
 subprocess.run(["cc","-std=c99","-Wall","-Wextra","-Werror","-O2","test-explosive-coverage.c","-o","test-explosive-coverage"],check=True)
 subprocess.run(["./test-explosive-coverage"],check=True)
+
+# Verify the exact V1.1 delta against the owner-tested V1 archive, not just the
+# production baseline. Every other accepted source byte must remain unchanged.
+accepted=Path("accepted-source")
+assert accepted.is_dir()
+ag=(accepted/"SP/code/game/g_mover.c").read_bytes()
+ac=(accepted/"SP/code/cgame/cg_event.c").read_bytes()
+ag=replace_once(ag,b'    {"crypt1", "t456", {-800, -384, 102}, "z16effect", 0x44574553},\n',b'')
+ag=replace_once(ag,b'    {"baseout", "t528", {-2048, -576, 44}, "t128", 0x44574553},',b'    {"baseout", "t528", {-2048, -576, 44}, "t128", 0x44574542},')
+ac=replace_once(ac,b'        case 0x44574544:\n',b"""        case 0x44574542: { /* Baseout t528 only: one shared flash for paired t527/t528. */
+            vec3_t blastOrigin;
+            VectorCopy(origin, blastOrigin);
+            blastOrigin[0] -= 64.0f;
+            blastOrigin[2] += 64.0f;
+            CG_SpawnDarkWolfPropBlastDlight(blastOrigin,DARKWOLF_PROP_BLAST_PROFILE_DAMAGE);
+            break;
+        }
+        case 0x44574544:
+""")
+assert game.read_bytes()==ag
+assert cg.read_bytes()==ac
+prior={p.relative_to(accepted).as_posix():p.read_bytes() for p in (accepted/"SP").rglob("*") if p.is_file()}
+current={p.relative_to(ROOT).as_posix():p.read_bytes() for p in (ROOT/"SP").rglob("*") if p.is_file()}
+assert prior.keys()==current.keys()
+assert {n for n in prior if prior[n]!=current[n]}=={"SP/code/game/g_mover.c","SP/code/cgame/cg_event.c"}
+print("PASS: exact accepted V1 source delta is limited to Crypt1 row removal and Baseout row/one client branch.")
