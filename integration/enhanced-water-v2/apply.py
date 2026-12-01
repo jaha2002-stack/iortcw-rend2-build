@@ -18,7 +18,7 @@ edit('Makefile','  $(B)/rend2/glsl/dwfinal_fp.o '+chr(92),'  $(B)/rend2/glsl/dww
 edit('code/rend2/tr_local.h','shaderProgram_t dwFinalPolishShader;', 'shaderProgram_t dwWaterShader[2];\n\timage_t *dwWaterNormal[2];\n\tshaderProgram_t dwFinalPolishShader;')
 edit('code/rend2/tr_local.h','extern cvar_t *r_dwA2C;', 'extern cvar_t *r_dwWaterMode;\nextern cvar_t *r_dwA2C;')
 edit('code/rend2/tr_init.c','cvar_t *r_dwA2C;', 'cvar_t *r_dwWaterMode;\ncvar_t *r_dwA2C;')
-edit('code/rend2/tr_init.c','r_dwA2C = ri.Cvar_Get("r_dwA2C", "1", CVAR_ARCHIVE);','r_dwWaterMode = ri.Cvar_Get("r_dwWaterMode", "2", CVAR_ARCHIVE);\n\tri.Cvar_CheckRange(r_dwWaterMode, 0, 2, qtrue);\n\tr_dwA2C = ri.Cvar_Get("r_dwA2C", "1", CVAR_ARCHIVE);')
+edit('code/rend2/tr_init.c','r_dwA2C = ri.Cvar_Get("r_dwA2C", "1", CVAR_ARCHIVE);','r_dwWaterMode = ri.Cvar_Get("r_dwWaterMode", "2", CVAR_ARCHIVE);\n\tri.Cvar_CheckRange(r_dwWaterMode, 0, 3, qtrue);\n\tr_dwA2C = ri.Cvar_Get("r_dwA2C", "1", CVAR_ARCHIVE);')
 edit('code/rend2/tr_glsl.c','extern const char *fallbackShader_dwfinal_fp;', 'extern const char *fallbackShader_dwfinal_fp;\nextern const char *fallbackShader_dwwater_vp;\nextern const char *fallbackShader_dwwater_fp;')
 edit('code/rend2/tr_glsl.c','void GLSL_InitGPUShaders(void)', '''
 /* Two periodic, independent slope maps, generated once, no external assets. */
@@ -63,7 +63,7 @@ static void DW_InitWaterShaders(void)
             pixels, 64, 64, IMGTYPE_COLORALPHA,
             IMGFLAG_MIPMAP | IMGFLAG_NO_COMPRESSION | IMGFLAG_NOLIGHTSCALE | IMGFLAG_PBRDATA, GL_RGBA8);
     }
-    ri.Printf(PRINT_ALL, "DW Water V2: normal/Fresnel=%d cubemap=%d\\n",
+    ri.Printf(PRINT_ALL, "DW Water V2.1 READY: normal/Fresnel=%d cubemap=%d\\n",
         !!tr.dwWaterShader[0].program, !!tr.dwWaterShader[1].program);
 }
 
@@ -86,7 +86,8 @@ varying vec3 var_Normal;
 vec3 DeformPosition('''+deform+'''
 void main() {
     vec3 pos = attr_Position;
-    if (u_DeformGen != DGEN_NONE)
+    // DGEN_NONE is zero in deformGen_t; stock GLSL header does not export it.
+    if (u_DeformGen != 0)
         pos = DeformPosition(pos, attr_Normal, attr_TexCoord0.st);
     var_World = pos;
     var_Normal = attr_Normal;
@@ -112,6 +113,8 @@ varying vec3 var_World;
 varying vec3 var_Normal;
 
 void main() {
+    // Diagnostic mode: unmistakable output, independent of probes and lighting.
+    if (u_BaseColor.a < 0.0) { gl_FragColor = vec4(1.0,0.0,1.0,1.0); return; }
     vec3 N0 = normalize(var_Normal);
     vec3 V = normalize(u_ViewOrigin-var_World);
     if (dot(N0,V)<0.0) N0=-N0;
@@ -165,7 +168,7 @@ void main() {
 }
 ''')
 add('code/rend2/tr_dw_water.inc','''
-/* DarkWolf Water B: strictly world-only, exact material basename, main color draw. */
+/* DarkWolf Water B V2.1: strictly world-only, exact material basename, main color draw. */
 static int DW_WaterProfile(shaderCommands_t *input)
 {
     char name[MAX_QPATH];
@@ -210,7 +213,8 @@ static qboolean DW_DrawWater(shaderCommands_t *input, int deformGen, const vec5_
         VectorSet4(wave,0.0028f,0.014f,0.008f,0.43f);
         VectorSet4(spec,0.25f,0.85f,0.65f,2.0f);
     }
-    if (r_dwWaterMode->integer>=2 && tr.dwWaterShader[1].program &&
+    if (r_dwWaterMode->integer==3) tint[3]=-1.0f;
+    if (r_dwWaterMode->integer==2 && tr.dwWaterShader[1].program &&
         r_cubeMapping->integer && tr.cubemaps && input->cubemapIndex>0 &&
         input->cubemapIndex<=tr.numCubemaps)
     {
@@ -253,6 +257,21 @@ static qboolean DW_DrawWater(shaderCommands_t *input, int deformGen, const vec5_
     GL_BindToTMU(tr.dwWaterNormal[1],TB_DELUXEMAP);
     GL_State(GLS_SRCBLEND_ONE|GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA);
     R_DrawElements(input->numIndexes,input->firstIndex);
+    {
+        static char map[MAX_QPATH];
+        static unsigned int seen[3];
+        unsigned int bit=1u << (r_dwWaterMode->integer*2+(cube?1:0));
+        const char *current=tr.world?tr.world->baseName:"unknown";
+        if (Q_stricmp(map,current)) {
+            Q_strncpyz(map,current,sizeof(map));
+            Com_Memset(seen,0,sizeof(seen));
+        }
+        if (!(seen[p-1]&bit)) {
+            seen[p-1]|=bit;
+            ri.Printf(PRINT_ALL,"DW Water V2.1 DRAW map=%s material=%s mode=%d cubemap=%d indexes=%d\\n",
+                current,input->shader->name,r_dwWaterMode->integer,cube?input->cubemapIndex:0,input->numIndexes);
+        }
+    }
     return qtrue;
 }
 '''.lstrip())
