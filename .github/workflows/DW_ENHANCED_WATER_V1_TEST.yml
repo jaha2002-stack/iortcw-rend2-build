@@ -1,0 +1,156 @@
+name: DarkWolf Enhanced Water Visual Quality V1 Test
+on:
+  push:
+    branches: [feature/dw-enhanced-water-visual-v1]
+    paths: ['.github/workflows/DW_ENHANCED_WATER_V1_TEST.yml','integration/water-v1/**']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-enhanced-water-visual-v1-test-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify protected baseline and exact source
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/46628727827" | jq -e '.conclusion=="success" and .head_sha=="6623a647b9bbdca2fb0efbf5b14529aa30f16098"'
+          mkdir incoming source
+          gh release download darkwolf-explosive-coverage-v1-1-clean-production-20261201 -R "$GITHUB_REPOSITORY" -D incoming
+          (cd incoming && sha256sum -c SHA256SUMS.txt)
+          cat <<'SUMS' | sha256sum -c
+          403ff71d8c63bb95162174a8227d043530b5f56a9214897b84066e99fd277d59  incoming/DarkWolf_Rend2_Explosive_Dynamic_Light_Coverage_V1_1_Clean_Production_Win64.zip
+          ede3f17beb36798ec96284dae0a1570ff77628789018dab84b5f423cf194d5b9  incoming/DarkWolf_Rend2_Explosive_Dynamic_Light_Coverage_V1_1_Exact_Source.tar.gz
+          SUMS
+          tar xzf incoming/*Exact_Source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+          grep -q 'look for a .mtr file first' source/SP/code/rend2/tr_shader.c
+          grep -q 'ri.FS_ListFiles( "scripts", ".shader"' source/SP/code/rend2/tr_shader.c
+          grep -q 'for ( i = numShaderFiles - 1; i >= 0 ; i-- )' source/SP/code/rend2/tr_shader.c
+      - name: Fetch original licensed assets for private CI validation only
+        env:
+          GH_TOKEN: ${{ secrets.DARKWOLF_RTCW_ASSET_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          mkdir -p retail/parts retail/unpacked
+          gh release download rtcw-retail-v1 --repo jaha2002-stack/DarkWolfRTCW-TestAssets --dir retail/parts --pattern 'rtcw-assets.*'
+          (cd retail/parts && cat rtcw-assets.zip.part001 rtcw-assets.zip.part002 > ../rtcw-assets.zip)
+          echo "$(awk 'NF{print $1;exit}' retail/parts/rtcw-assets.sha256)  retail/rtcw-assets.zip" | sha256sum -c
+          unzip -q retail/rtcw-assets.zip -d retail/unpacked || test "$?" = 1
+          main="$(dirname "$(find "$PWD/retail/unpacked" -type f -iname pak0.pk3 -print -quit)")"
+          test -f "$main/pak0.pk3"
+          printf '%s\n' "$main" > .retail-main
+          find "$main" -maxdepth 1 -type f -iname '*.pk3' -print0 | sort -z | xargs -0 sha256sum > retail-before.sha256
+      - name: Compile installer and test real retail material override
+        run: |
+          set -euo pipefail
+          main="$(cat .retail-main)"
+          mkdir -p "$PWD/test-home/Main" evidence
+          home="$PWD/test-home/Main"
+          pwsh -NoProfile -File integration/water-v1/Install-WaterV1.ps1 -BaseMain "$main" -HomeMain "$home" | tee evidence/installer-test.txt
+          pk="$home/zzzzzzzzzzzz_dw_water_v1.pk3"
+          test -f "$pk"
+          unzip -t "$pk"
+          python3 - "$pk" <<'PY'
+          import sys,zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              assert set(z.namelist())=={'scripts/liquid.mtr','darkwolf_water_v1/ownership.txt'},z.namelist()
+          PY
+          pwsh -NoProfile -File integration/water-v1/Install-WaterV1.ps1 -BaseMain "$main" -HomeMain "$home" | tee -a evidence/installer-test.txt
+          pwsh -NoProfile -File integration/water-v1/Install-WaterV1.ps1 -BaseMain "$main" -HomeMain "$home" -Remove | tee -a evidence/installer-test.txt
+          test ! -e "$pk"
+          # Simulate a user's existing same-name MTR override. It must be retained
+          # except for the three target material stage blocks.
+          python3 - "$main" "$home" <<'PY'
+          import pathlib,zipfile,sys
+          base,home=map(pathlib.Path,sys.argv[1:])
+          with zipfile.ZipFile(base/'pak0.pk3') as z:
+              raw=z.read('scripts/liquid.shader')
+          with zipfile.ZipFile(home/'zzzz_user_override_fixture.pk3','w') as z:
+              z.writestr('scripts/liquid.mtr',raw+b'\n// DW_WATER_UNRELATED_USER_MTR_FIXTURE\n')
+          PY
+          pwsh -NoProfile -File integration/water-v1/Install-WaterV1.ps1 -BaseMain "$main" -HomeMain "$home" | tee -a evidence/installer-test.txt
+          python3 - "$pk" <<'PY'
+          import sys,zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              assert b'DW_WATER_UNRELATED_USER_MTR_FIXTURE' in z.read('scripts/liquid.mtr')
+          PY
+          pwsh -NoProfile -File integration/water-v1/Install-WaterV1.ps1 -BaseMain "$main" -HomeMain "$home" -Remove | tee -a evidence/installer-test.txt
+          test ! -e "$pk"
+          test -f "$home/zzzz_user_override_fixture.pk3"
+          sha256sum --quiet -c retail-before.sha256
+          echo 'PASS: retail installer, MTR precedence fixture, reinstall, removal and untouched original PK3 hashes' | tee -a evidence/installer-test.txt
+      - name: Package complete unchanged game runtime plus local installer
+        run: |
+          python3 -B - <<'PY'
+          import os,json,sys,shutil
+          from pathlib import Path
+          sys.path.insert(0,'integration/localvol-production')
+          from prepare import digest,unpack,checksum_index,write_zip,RUNTIME_SUFFIXES
+          base_path=next(Path('incoming').glob('*Clean_Production_Win64.zip'))
+          source_path=next(Path('incoming').glob('*Exact_Source.tar.gz'))
+          base=unpack(base_path)
+          m=json.loads(base['PRODUCTION_MANIFEST.json'])
+          assert m['promotion_run']==46628727827 and m['promotion_commit']=='6623a647b9bbdca2fb0efbf5b14529aa30f16098'
+          assert base['SHA256SUMS.txt']==checksum_index({n:d for n,d in base.items() if n!='SHA256SUMS.txt'})
+          assert digest(source_path.read_bytes())==m['exact_source_archive_sha256']
+          runtime={n:digest(d) for n,d in base.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}
+          assert len(runtime)==30 and runtime==m['runtime_files_sha256']
+          clean=dict(base)
+          clean.pop('SHA256SUMS.txt')
+          for p in Path('integration/water-v1').glob('*'):
+              if p.suffix in {'.cs','.ps1'}: clean['water-v1/'+p.name]=p.read_bytes()
+          clean['RUN_DARKWOLF_WATER_V1.cmd']=b'@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\ncd /d "%~dp0"\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File "%CD%\\water-v1\\Install-WaterV1.ps1" -GameRoot "%CD%"\r\nif errorlevel 1 (\r\n  echo Water V1 not applied. Original game unchanged.\r\n  pause\r\n  exit /b 1\r\n)\r\ncall "%CD%\\RUN_DARKWOLF_IFLC_CLEAN.bat"\r\nexit /b %errorlevel%\r\n'
+          clean['REMOVE_DARKWOLF_WATER_V1.cmd']=b'@echo off\r\ncd /d "%~dp0"\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File "%CD%\\water-v1\\Install-WaterV1.ps1" -GameRoot "%CD%" -Remove\r\npause\r\n'
+          report="""# DarkWolf Rend2 — Enhanced Water Visual Quality V1 TEST
+
+          База: Run 46628727827. Все 30 исходных runtime-файлов и точный архив движка сохранены без изменения. Вода Forest lake_m01/river_m01 и Dam water_dam использует слои оригинального water_calm2 (Village2/Factory), с количеством исходных стадий 4/3/2 и сохранёнными исходными заголовками, waterfogvars и surfaceparm. Lake: три медленных слоя; river: два слоя направленного течения; Dam: один слой ряби и lightmap. Это текстурная имитация воды, а не новая технология Fresnel/refraction.
+
+          Установка: извлечь ZIP в отдельную копию рабочей папки игры с оригинальными Main/*.pk3 и используемыми текстурными модами. Закрыть RTCW. Запустить RUN_DARKWOLF_WATER_V1.cmd вместо обычного запуска. Windows PowerShell 5.1 или совместимый PowerShell; Python и перекомпиляция движка не нужны. Создаётся локальный PK3 в Main активного fs_homepath. Он содержит только одноимённые MTR-переопределения, сформированные из установленных ресурсов, с неизменными остальными определениями. Оригинальные PK3 не переписываются. Если изменены схемы водных материалов или конфликтуют активные определения, установщик завершится ошибкой вместо повреждения материалов; пришлите текст ошибки. Для отката закрыть игру и запустить REMOVE_DARKWOLF_WATER_V1.cmd, затем обычный RUN_DARKWOLF_IFLC_CLEAN.bat. Если использован нестандартный homepath, запустить Install-WaterV1.ps1 с явными BaseMain/HomeMain.
+
+          Автоматическая проверка: реальные оригинальные PK3, сохранение нетронутых определений, MTR приоритет, повторная установка, удаление и SHA оригинальных пакетов. Не включены оригинальные игровые ресурсы и сгенерированный из них PK3: он формируется локально. Windows игровой/GPU тест не выполнен. Равенство числа исходных стадий не гарантирует равенства фактических GPU проходов после CollapseStagesToGLSL; сравнить время кадра на Forest/Dam. Village2/Factory, туман под водой, береговые стыки, прозрачность, HDR, volumetric, тени, взрывы, FPS — обязательная игровая приёмка. Не выполнять Promotion до приёмки. Прежняя защищённая база неизменна.
+          """
+          report='\n'.join(line.lstrip() for line in report.splitlines())+'\n'
+          manifest={'status':'ENHANCED_WATER_VISUAL_V1_TEST','base_run':46628727827,'base_commit':m['promotion_commit'],'build_run':int(os.environ['GITHUB_RUN_ID']),'build_commit':os.environ['GITHUB_SHA'],'base_zip_sha256':digest(base_path.read_bytes()),'source_archive_sha256':digest(source_path.read_bytes()),'source_index_sha256':m['source_index_sha256'],'unchanged_runtime_sha256':runtime,'changed_runtime_files':[],'changed_engine_source_paths':[],'target_materials':{'textures/liquids/lake_m01':4,'textures/liquids/river_m01':3,'textures/liquids/water_dam':2},'reference':'textures/liquids/water_calm2','retail_material_audit_run':46632359101,'retail_installer_tests':'PASS','windows_game_visual':'NOT_RUN','performance':'NOT_RUN','locally_generated_pk3':True}
+          clean['README_WATER_V1_RU.md']=report.encode()
+          clean['WATER_V1_TEST_MANIFEST.json']=(json.dumps(manifest,indent=2)+'\n').encode()
+          clean['docs/WATER_V1_INSTALLER_TEST.txt']=Path('evidence/installer-test.txt').read_bytes()
+          assert all(clean[n]==d for n,d in base.items() if n!='SHA256SUMS.txt')
+          assert {n:digest(d) for n,d in clean.items() if Path(n).suffix.lower() in RUNTIME_SUFFIXES}==runtime
+          assert not any(n.lower().endswith(('.pk3','.bsp','.tga','.jpg','.mtr','.shader')) for n in clean)
+          clean['SHA256SUMS.txt']=checksum_index(clean)
+          out=Path('dist');out.mkdir()
+          name='DarkWolf_Rend2_Enhanced_Water_Visual_V1_Test_Win64'
+          write_zip(out/(name+'.zip'),clean,root=name)
+          shutil.copyfile(source_path,out/source_path.name)
+          (out/'WATER_V1_TEST_MANIFEST.json').write_bytes(clean['WATER_V1_TEST_MANIFEST.json'])
+          (out/'README_WATER_V1_RU.md').write_bytes(clean['README_WATER_V1_RU.md'])
+          (out/'SHA256SUMS.txt').write_bytes(checksum_index({p.name:p.read_bytes() for p in out.iterdir()}))
+          print('PASS: all 30 runtime files and exact engine source byte-identical; no retail content published.')
+          PY
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Enhanced_Water_Visual_V1_Test
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+      - name: Publish separate test prerelease only
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --title 'DarkWolf Rend2 — Enhanced Water Visual Quality V1 TEST (Win64)' --notes 'Base Run 46628727827 unchanged. Local MTR override using original water_calm2 layers; no engine rebuild. Run RUN_DARKWOLF_WATER_V1.cmd in the game folder. Retail installer tests passed; Windows visuals and FPS pending. No promotion.' dist/*
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name==$tag) | .id')"
+          test -n "$id"
+          api="repos/$GITHUB_REPOSITORY/releases/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha and (.assets|length)==5'
+          for f in dist/*; do
+            expected="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            gh api "$api" | jq -e --arg n "$(basename "$f")" --arg d "$expected" 'any(.assets[]; .name==$n and .digest==$d and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
