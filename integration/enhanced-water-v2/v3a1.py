@@ -44,7 +44,7 @@ static void DW_WaterCaptureDiagnostic(const char *reason,FBO_t *src)
     int mode=r_dwWaterOptics?r_dwWaterOptics->integer:0;
     if (Q_stricmp(last,reason) || Q_stricmp(map,current) || lastOptics!=mode) {
         Q_strncpyz(last,reason,sizeof(last)); Q_strncpyz(map,current,sizeof(map)); lastOptics=mode;
-        ri.Printf(PRINT_ALL,"DW Water V3A.1 CAPTURE map=%s requested=%d reason=%s src=%s target=%s rdflags=0x%x viewflags=0x%x viewport=%d,%d,%d,%d fbo=%dx%d projection14=%.5f\\\\n",
+        ri.Printf(PRINT_ALL,"DW Water V3A.1 CAPTURE map=%s requested=%d reason=%s src=%s target=%s rdflags=0x%x viewflags=0x%x viewport=%d,%d,%d,%d fbo=%dx%d projection14=%.5f\\n",
             current,mode,reason,src?src->name:"NULL",
             backEnd.viewParms.targetFbo?backEnd.viewParms.targetFbo->name:"NULL",
             backEnd.refdef.rdflags,backEnd.viewParms.flags,
@@ -91,7 +91,7 @@ static qboolean DW_WaterCaptureScene(void)
         colorError=qglGetError();
         FBO_FastBlit(src,NULL,tr.dwWaterSceneFbo,NULL,GL_DEPTH_BUFFER_BIT,GL_NEAREST);
         depthError=qglGetError();
-        ri.Printf(PRINT_ALL,"DW Water V3A.1 PROBE colorError=0x%x depthError=0x%x priorError=0x%x size=%dx%d msaa=%d hdr=%d\\\\n",
+        ri.Printf(PRINT_ALL,"DW Water V3A.1 PROBE colorError=0x%x depthError=0x%x priorError=0x%x size=%dx%d msaa=%d hdr=%d\\n",
             colorError,depthError,prior,src->width,src->height,r_ext_framebuffer_multisample->integer,r_hdr->integer);
     } else {
         /* Both attachments in ONE blit on the normal per-view path. */
@@ -104,7 +104,7 @@ static qboolean DW_WaterCaptureScene(void)
     restoreError=qglGetError();
     tr.dwWaterCaptureValid=(colorError==GL_NO_ERROR && depthError==GL_NO_ERROR && restoreError==GL_NO_ERROR);
     if (!tr.dwWaterCaptureValid) {
-        ri.Printf(PRINT_WARNING,"DW Water V3A.1 BLIT_FAIL colorOrCombined=0x%x depth=0x%x restore=0x%x prior=0x%x\\\\n",
+        ri.Printf(PRINT_WARNING,"DW Water V3A.1 BLIT_FAIL colorOrCombined=0x%x depth=0x%x restore=0x%x prior=0x%x\\n",
             colorError,depthError,restoreError,prior);
         tr.dwWaterCaptureProbe=-1;
         DW_WaterCaptureDiagnostic("blit-error",src);

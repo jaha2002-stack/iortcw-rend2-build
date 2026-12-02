@@ -6,7 +6,7 @@ h=(r.parent/'renderer/tr_types.h').read_text()
 # Extract literal flags from actual header; compile exact capture guard.
 defs='\n'.join(l for l in h.splitlines() if re.match(r'#define\s+RDF_',l))
 vh=(r/'tr_local.h').read_text()
-vdefs='\n'.join(l for l in vh.splitlines() if re.match(r'#define\s+VPF_',l))
+vdefs=re.search(r'typedef enum\s*\{\s*VPF_NONE[^{}]*\}\s*viewParmFlags_t\s*;',vh).group()
 a=s.index('static const char *DW_WaterCaptureReject(')
 b=s.index('static void DW_WaterCaptureDiagnostic',a)
 code='#include <assert.h>\n#include <stddef.h>\n#include <stdio.h>\ntypedef int qboolean;\n'+defs+'\n'+vdefs+'\n'+s[a:b]+r'''
