@@ -23,6 +23,7 @@ int main(void) {
     s.name="textures/liquids/river_m01"; assert(DW_WaterMaterial(&s,0)==2);
     s.name="textures/liquids/water_dam"; assert(DW_WaterMaterial(&s,0)==3);
     s.name="textures/liquids/water_calm2"; assert(DW_WaterMaterial(&s,1)==4 && !DW_WaterMaterial(&s,0));
+    s.name="textures/liquids/water_norway"; s.contentFlags=0; assert(DW_WaterMaterial(&s,1)==4 && !DW_WaterMaterial(&s,0)); s.contentFlags=CONTENTS_WATER;
     s.name="textures/custom/pond"; assert(DW_WaterMaterial(&s,1)==4 && !DW_WaterMaterial(&s,0));
     s.name="textures/custom/water_decal"; s.contentFlags=0; assert(!DW_WaterMaterial(&s,1));
     s.contentFlags=CONTENTS_WATER|CONTENTS_LAVA; assert(!DW_WaterMaterial(&s,1));
@@ -41,6 +42,8 @@ int main(void) {
     assert(!DW_WaterSortSafe(SS_BLEND0,GLS_DEPTHMASK_TRUE,0));
     assert(!DW_WaterSortSafe(SS_PORTAL,0,0));
     assert(!DW_WaterSortSafe(SS_FOG,0,0));
+    assert(DW_WaterSortSafe(SS_UNDERWATER,GLS_SRCBLEND_ONE|GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA,0));
+    assert(!DW_WaterSortSafe(SS_UNDERWATER,0,0));
     assert(!DW_WaterSortSafe(SS_BLEND0,GLS_DEPTHTEST_DISABLE,0));
     puts("PASS water policy: exact Forest/Dam, semantic water, exclusions, opaque/transparent depth guards");
 }
