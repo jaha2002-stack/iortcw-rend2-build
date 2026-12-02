@@ -34,3 +34,27 @@ assert 'dwWaterReflectionFrame==backEnd.viewParms.frameCount' in w
 assert 'dwWaterReflectionScene==backEnd.viewParms.frameSceneNum' in w
 assert 'DW_PlanarDrawEligible(drawSurf)' in b
 print('PASS V3B isolation, frame/scene identity and single-pass source contracts; GPU runtime NOT tested')
+
+# Exact current FBO_Init source budget. Overestimate by counting all branches
+# simultaneously; correct the explicit loops, but do not assume runtime flags.
+import re
+h=(r/'tr_local.h').read_text()
+f=(r/'tr_fbo.c').read_text()
+limit=int(re.search(r'#define\s+MAX_FBOS\s+(\d+)',h).group(1))
+shadows=int(re.search(r'#define\s+MAX_DRAWN_PSHADOWS\s+(\d+)',h).group(1))
+levels=int(re.search(r'#define\s+REND2_BLOOM_PYRAMID_LEVELS\s+(\d+)',h).group(1))
+init=f[f.index('void FBO_Init(void)'):f.index('void FBO_Shutdown(void)')]
+# Current exact implementation: 28 call sites, including two mutually
+# exclusive _render allocations. Count both for a conservative bound.
+calls=len(re.findall(r'\bFBO_Create\(',init))
+assert calls==28, ('audit new FBO call sites before changing budget',calls)
+upper=calls+(shadows-1)+(4-1)+(2-1)+(2-1)+2*(levels-1)
+assert limit==96 and upper==68 and limit-upper>=16
+assert 'fbos[MAX_FBOS]' in h
+assert 'if(tr.numFBOs >= MAX_FBOS)' in f
+assert init.index('FBO_Create("_volumetricLampHalf"')<init.index('FBO_Create("_dwWaterScene"')<init.index('FBO_Create("_dwWaterReflection"')
+assert 'tr.dwWaterSceneDepth && tr.numFBOs < MAX_FBOS' in init
+assert 'tr.dwWaterReflectionDepth && tr.numFBOs < MAX_FBOS' in init
+assert 'FBO budget total=%d limit=%d scene=%d reflection=%d' in init
+assert 'for(i = 0; i < tr.numFBOs; i++)' in f[f.index('void FBO_Shutdown(void)'):]
+print('PASS V3B FBO registry: conservative upper=%d limit=%d headroom=%d; production first, guarded water allocation; actual OpenGL init pending'%(upper,limit,limit-upper))

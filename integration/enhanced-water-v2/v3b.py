@@ -318,3 +318,37 @@ edit('glsl/dwwater_fp.glsl','    if (u_Color.w>1.5) { gl_FragColor=vec4(0.9,0.0,
     if (u_EnableTextures.w>0.5 && u_Color.w>0.5 && u_Color.y<0.5 &&
         V.z>0.0 && abs(N0.z)>0.7) { gl_FragColor=vec4(0.0); return; }''')
 print('V3B: isolated reflected geometry pass, one plane per frame, depth validity and refraction edge guard.')
+
+
+# V3B startup fix: the owner log reached both water FBOs then hit MAX_FBOS.
+# Registry capacity is software-only; FBO_Create still allocates on demand.
+edit('tr_local.h','#define\tMAX_FBOS      64','#define\tMAX_FBOS      96 // includes independent water capture and reflection')
+edit('tr_fbo.c','if(tr.numFBOs == MAX_FBOS)','if(tr.numFBOs >= MAX_FBOS)')
+edit('tr_fbo.c','ri.Error(ERR_DROP, "FBO_Create: MAX_FBOS hit");','ri.Error(ERR_DROP, "FBO_Create: MAX_FBOS hit allocating %s (used=%d limit=%d)", name, tr.numFBOs, MAX_FBOS);')
+# Allocate every existing production FBO first, then the already accepted
+# refraction capture, then optional reflection. Never starve the lamp-half
+# target or any other previously accepted effect if future capacity is tight.
+fboPath=r/'tr_fbo.c'
+fbo=fboPath.read_bytes()
+start=fbo.index(b'    if (tr.renderFbo && tr.dwWaterReflectionColor && tr.dwWaterReflectionDepth) {')
+scene=fbo.index(b'    /* Separate, single-sample same-size color/depth capture for legal MSAA blit.',start)
+end=fbo.index(b'\t// clear render buffer',scene)
+reflectionBlock=fbo[start:scene]
+sceneBlock=fbo[scene:end]
+assert reflectionBlock.count(b'FBO_Create(')==1 and sceneBlock.count(b'FBO_Create(')==1
+fbo=fbo[:start]+fbo[end:]
+anchor=b'\n\tGL_CheckErrors();\n\n\tGL_BindFramebuffer(GL_FRAMEBUFFER, 0);\n\tglState.currentFBO = NULL;\n}'
+assert fbo.count(anchor)==1
+sceneBlock=sceneBlock.replace(b'if (tr.renderFbo && tr.dwWaterSceneColor && tr.dwWaterSceneDepth) {',b'if (tr.renderFbo && tr.dwWaterSceneColor && tr.dwWaterSceneDepth && tr.numFBOs < MAX_FBOS) {',1)
+reflectionBlock=reflectionBlock.replace(b'if (tr.renderFbo && tr.dwWaterReflectionColor && tr.dwWaterReflectionDepth) {',b'if (tr.renderFbo && tr.dwWaterReflectionColor && tr.dwWaterReflectionDepth && tr.numFBOs < MAX_FBOS) {',1)
+log=b'''    ri.Printf(PRINT_ALL,"DW Water V3B FBO budget production=%d limit=%d\\n",tr.numFBOs,MAX_FBOS);
+'''
+done=b'''    ri.Printf(PRINT_ALL,"DW Water V3B FBO budget total=%d limit=%d scene=%d reflection=%d\\n",
+        tr.numFBOs,MAX_FBOS,!!tr.dwWaterSceneFbo,!!tr.dwWaterReflectionFbo);
+    if (tr.renderFbo && !tr.dwWaterSceneFbo)
+        ri.Printf(PRINT_WARNING,"DW Water V3B scene capture unavailable; base water fallback\\n");
+    if (tr.renderFbo && !tr.dwWaterReflectionFbo)
+        ri.Printf(PRINT_WARNING,"DW Water V3B reflection unavailable; cubemap fallback\\n");
+'''
+fboPath.write_bytes(fbo.replace(anchor,b'\n'+log+sceneBlock+reflectionBlock+done+anchor,1))
+print('V3B startup fix: 96 registry slots; production FBOs first, water allocations guarded.')
