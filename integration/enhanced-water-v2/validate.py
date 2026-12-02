@@ -1,5 +1,8 @@
 """Compile GLSL with the actual protected renderer's header generator, not invented macros."""
 from pathlib import Path
+import sys
+program=sys.argv[1] if len(sys.argv)>1 else 'dwwater'
+assert program in ('dwwater','dwwaterlegacy')
 import re, subprocess, tempfile
 r=Path('source/SP/code/rend2')
 source=(r/'tr_glsl.c').read_text()
@@ -59,6 +62,6 @@ with tempfile.TemporaryDirectory() as tmp:
                     prefix=subprocess.check_output([str(exe),str(version),str(typ),str(cube),str(pbr)],text=True)
                     assert '#define DGEN_NONE' not in prefix
                     assert '#define DGEN_BULGE 7' in prefix
-                    (t/f'water.{stage}').write_text(prefix+(r/'glsl'/f'dwwater_{suffix}.glsl').read_text())
+                    (t/f'water.{stage}').write_text(prefix+(r/'glsl'/f'{program}_{suffix}.glsl').read_text())
                 subprocess.run(['glslangValidator','-l',str(t/'water.vert'),str(t/'water.frag')],check=True)
                 print('PASS exact header: GLSL 1.%02d cube=%d pbr=%d'%(version,cube,pbr),flush=True)

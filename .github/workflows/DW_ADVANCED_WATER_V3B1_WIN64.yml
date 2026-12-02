@@ -1,0 +1,91 @@
+name: DarkWolf Advanced Water V3B.1 Win64 TEST
+on:
+  push:
+    branches: [feature/dw-advanced-water-v3b1]
+    paths: ['.github/workflows/DW_ADVANCED_WATER_V3B1_WIN64.yml', 'integration/enhanced-water-v2/**']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  build:
+    if: github.ref == 'refs/heads/feature/dw-advanced-water-v3b1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-advanced-water-v3b1-test-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify protected Run 46628727827 and exact source
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/46628727827" | jq -e '.conclusion=="success" and .head_sha=="6623a647b9bbdca2fb0efbf5b14529aa30f16098"'
+          mkdir incoming source
+          gh run download 46628727827 -R "$GITHUB_REPOSITORY" -n DarkWolf_Rend2_Explosive_Dynamic_Light_Coverage_V1_1_Clean_Production -D incoming
+          (cd incoming && sha256sum -c SHA256SUMS.txt)
+          mv incoming/*Clean_Production_Win64.zip incoming/base.zip
+          mv incoming/*Exact_Source.tar.gz incoming/source.tar.gz
+          echo '403ff71d8c63bb95162174a8227d043530b5f56a9214897b84066e99fd277d59  incoming/base.zip' | sha256sum -c
+          echo 'ede3f17beb36798ec96284dae0a1570ff77628789018dab84b5f423cf194d5b9  incoming/source.tar.gz' | sha256sum -c
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+      - name: Apply isolated water source patch
+        run: |
+          python3 -B integration/enhanced-water-v2/apply.py
+          python3 -B integration/enhanced-water-v2/v3a.py
+          python3 -B integration/enhanced-water-v2/v3a1.py
+          cp source/SP/code/rend2/glsl/dwwater_fp.glsl legacy-water-fp.glsl
+          cp source/SP/code/rend2/glsl/dwwater_vp.glsl legacy-water-vp.glsl
+          python3 -B integration/enhanced-water-v2/v3b.py
+          python3 -B integration/enhanced-water-v2/v3b1.py
+      - name: Install Win64 toolchain
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -y --no-install-recommends install gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 build-essential jq glslang-tools
+      - name: Validate shader variants using exact renderer header generator
+        run: |
+          python3 -B integration/enhanced-water-v2/validate.py
+          python3 -B integration/enhanced-water-v2/validate.py dwwaterlegacy
+      - name: Native water material and depth-state policy tests
+        run: python3 -B integration/enhanced-water-v2/test_policy.py
+      - name: Validate optical math and source contracts
+        run: |
+          python3 -B integration/enhanced-water-v2/test_v3a.py
+          python3 -B integration/enhanced-water-v2/test_v3a1.py
+          python3 -B integration/enhanced-water-v2/test_v3b.py
+          python3 -B integration/enhanced-water-v2/test_v3b1.py
+      - name: Compile renderer with production flags
+        run: |
+          mkdir logs
+          make -C source/SP -j4 release VERSION=1.51d-SP_DarkWolf-Lamp-Control-V12-Exact-Visible PLATFORM=mingw32 ARCH=x86_64 BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 BUILD_GAME_QVM=0 BUILD_BASEGAME=1 BUILD_RENDERER_REND2=1 USE_RENDERER_DLOPEN=1 CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix WINDRES=x86_64-w64-mingw32-windres > logs/win64.log 2>&1 || { tail -150 logs/win64.log; exit 1; }
+          find source/SP/build/release-mingw32-x86_64 -name renderer_sp_rend2_x64.dll -exec x86_64-w64-mingw32-strip --strip-debug {} +
+      - name: Verify and package
+        run: |
+          python3 -B integration/enhanced-water-v2/package.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Advanced_Water_V3B_1_Test
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: Advanced_Water_V3B_1_Build_Log
+          path: logs/win64.log
+          if-no-files-found: ignore
+      - name: Publish test prerelease, never latest
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --title 'DarkWolf Rend2 — Advanced Water V3B.1 TEST (Win64)' --notes 'Protected Run 46628727827. V3B.1: exact separate legacy program, world clock, flow diagnostics, Norway profile, night Dam tint; one plane per frame, main visible-list coverage only. Visual and performance acceptance pending; no promotion.' dist/*
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name==$tag) | .id')"
+          test -n "$id"
+          api="repos/$GITHUB_REPOSITORY/releases/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha and (.assets|length)==5'
+          for f in dist/*; do
+            expected="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            gh api "$api" | jq -e --arg n "$(basename "$f")" --arg d "$expected" 'any(.assets[]; .name==$n and .digest==$d and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
