@@ -28,33 +28,33 @@ expected=m['binary_and_import_audit']
 expected[module]['sha256']=digest(runtime[module])
 with TemporaryDirectory() as tmp:
     audit=inspect_binaries(Path(tmp),runtime,{'architecture_and_imports':expected})
-assert all(s in runtime[module] for s in (b'r_dwWaterMode',b'r_dwWaterFlow',b'r_dwWaterOptics',b'DW Water V3A',b'r_flareGpuVisibility',b'flare_batch_dispatches'))
+assert all(s in runtime[module] for s in (b'r_dwWaterMode',b'r_dwWaterFlow',b'r_dwWaterOptics',b'DW Water V3A.1',b'r_dwWaterDamRipple',b'r_flareGpuVisibility',b'flare_batch_dispatches'))
 for shader in VOLUMETRIC_SHADERS:
     n=f'SP/code/rend2/glsl/{shader}.glsl'
     assert digest(sources[n])==prior[n]==m['embedded_shader_source_sha256'][n]
 out=Path('dist');out.mkdir()
-name='DarkWolf_Rend2_Advanced_Water_V3A_Test_Win64'
-source_name='DarkWolf_Rend2_Advanced_Water_V3A_Exact_Source'
+name='DarkWolf_Rend2_Advanced_Water_V3A_1_Test_Win64'
+source_name='DarkWolf_Rend2_Advanced_Water_V3A_1_Exact_Source'
 source_file=out/(source_name+'.tar.gz')
 new_index=checksum_index(sources)
 extra={p.relative_to(src).as_posix():p.read_bytes() for p in (src/'integration').rglob('*') if p.is_file()}
 for p in Path('integration/enhanced-water-v2').glob('*.py'):
     extra['integration/enhanced-water-v2/'+p.name]=p.read_bytes()
 write_source_archive(source_file,{**sources,**extra,'SOURCE_SHA256SUMS.txt':new_index},root=source_name)
-report="""# DarkWolf Rend2 Advanced Water V3A TEST — first milestone, not full Variant C
-Protected Run 46628727827; V2.2 reference Run 46713225653. Only renderer DLL changes, remaining runtime and protected shader hashes verified. Flow 1 uses affine authored scrolling stage coordinates (two if available), Flow 0 preserves V2.2. WaterMode 0 original, 1 normals, 2 cubemap/optics, 3 magenta plus plane diagnostics. WaterOptics 0 default preserves old composition; 1 enables isolated color/depth screen-space refraction for eligible full-viewport transparent main-view water; 2 shows approximate optical path. One same-size color/depth blit before first eligible water batch, may contain earlier translucent stages. Opaque water remains original V2.2 depth path; Norway explicitly recognized but runtime state may still reject. Plane inventory is diagnostic only. No reflected scene/planar reflection, opaque refraction, or adaptive reflection scheduling yet. Visual and FPS tests pending. No promotion.
+report="""# DarkWolf Rend2 Advanced Water V3A.1 TEST — Scene Capture & Refraction Fix
+Protected Run 46628727827; movement reference Run 46808071557. Fix local legacy RDF_UNDERWATER/RDF_DRAWSKYBOX alias (0x10), keep Portal Sky and global flags unchanged. Probe color and depth independently once per renderer init; subsequent normal capture one combined blit per eligible view. Bounded capture diagnostics and requested/effective optics logging; failure disables capture until renderer restart. WaterMode 2 + WaterOptics 1 enables opt-in transparent above-surface refraction. Optics 2 gray=estimated path, orange=capture rejected, red=invalid depth or view. Optics 0 preserves V3A Forest composition. DamRipple 1 blends authored moving UV and isotropic moving second layer; 0 restores V3A Dam. Opaque Dam has no refraction yet. No planar reflection. View-ray path approximation, shore fade and HDR/MSAA runtime quality/performance pending. Only renderer DLL changes. No promotion.
 """
-manifest={'status':'ADVANCED_WATER_V3A_TEST','base_run':46628727827,'base_commit':m['promotion_commit'],'build_run':int(os.environ['GITHUB_RUN_ID']),'build_commit':os.environ['GITHUB_SHA'],'base_zip_sha256':digest(Path('incoming/base.zip').read_bytes()),'changed_source_paths':sorted(changed),'changed_runtime_files':[module],'unchanged_runtime_sha256':{n:digest(d) for n,d in runtime.items() if n!=module},'changed_runtime_sha256':{module:digest(runtime[module])},'binary_and_import_audit':audit,'milestone':'V3A','planar_reflection':'NOT_IMPLEMENTED','screen_space_refraction':'EXPERIMENTAL_OPT_IN_TRANSPARENT_ONLY','reference_run':46713225653,'visual_acceptance':'PENDING','performance':'NOT_RUN','source_index_sha256':digest(new_index),'source_archive_sha256':digest(source_file.read_bytes())}
+manifest={'status':'ADVANCED_WATER_V3A_1_1_TEST','base_run':46628727827,'base_commit':m['promotion_commit'],'build_run':int(os.environ['GITHUB_RUN_ID']),'build_commit':os.environ['GITHUB_SHA'],'base_zip_sha256':digest(Path('incoming/base.zip').read_bytes()),'changed_source_paths':sorted(changed),'changed_runtime_files':[module],'unchanged_runtime_sha256':{n:digest(d) for n,d in runtime.items() if n!=module},'changed_runtime_sha256':{module:digest(runtime[module])},'binary_and_import_audit':audit,'milestone':'V3A.1','planar_reflection':'NOT_IMPLEMENTED','screen_space_refraction':'EXPERIMENTAL_OPT_IN_TRANSPARENT_ONLY','reference_run':46808071557,'visual_acceptance':'PENDING','performance':'NOT_RUN','source_index_sha256':digest(new_index),'source_archive_sha256':digest(source_file.read_bytes())}
 clean={n:d for n,d in base.items() if n not in {'SHA256SUMS.txt','PRODUCTION_MANIFEST.json','PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md','README_RU.md','CHANGELOG_RU.md'}}
 clean.update(runtime)
 clean['docs/WATER_BASE_PRODUCTION_MANIFEST.json']=base['PRODUCTION_MANIFEST.json']
 clean['README_RU.md']=report.encode()
 clean['CHANGELOG_RU.md']=(report+'\n'+base['CHANGELOG_RU.md'].decode()).encode()
-clean['WATER_V3A_TEST_MANIFEST.json']=(json.dumps(manifest,indent=2)+'\n').encode()
+clean['WATER_V3A_1_TEST_MANIFEST.json']=(json.dumps(manifest,indent=2)+'\n').encode()
 clean['SHA256SUMS.txt']=checksum_index(clean)
 write_zip(out/(name+'.zip'),clean,root=name)
 assert unpack(out/(name+'.zip'))==clean
-(out/'WATER_V3A_TEST_MANIFEST.json').write_bytes(clean['WATER_V3A_TEST_MANIFEST.json'])
-(out/'WATER_V3A_REPORT.md').write_text(report)
+(out/'WATER_V3A_1_TEST_MANIFEST.json').write_bytes(clean['WATER_V3A_1_TEST_MANIFEST.json'])
+(out/'WATER_V3A_1_REPORT.md').write_text(report)
 (out/'SHA256SUMS.txt').write_bytes(checksum_index({p.name:p.read_bytes() for p in out.iterdir()}))
 print('PASS: only Rend2 DLL changed; protected runtime and shaders preserved.')
