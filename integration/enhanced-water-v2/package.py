@@ -28,33 +28,33 @@ expected=m['binary_and_import_audit']
 expected[module]['sha256']=digest(runtime[module])
 with TemporaryDirectory() as tmp:
     audit=inspect_binaries(Path(tmp),runtime,{'architecture_and_imports':expected})
-assert all(s in runtime[module] for s in (b'r_dwWaterMode',b'r_dwWaterFlow',b'r_dwWaterOptics',b'DW Water V3B.1',b'r_dwWaterFlowDebug',b'r_dwWaterNorway',b'r_dwWaterDamNight',b'r_dwWaterPlanar',b'r_dwWaterPlanarQuality',b'r_dwWaterDamRipple',b'r_flareGpuVisibility',b'flare_batch_dispatches'))
+assert all(s in runtime[module] for s in (b'r_dwWaterMode',b'r_dwWaterFlow',b'r_dwWaterOptics',b'DW Water V3B.1',b'DW Water V3B.2 COLOR',b'r_dwWaterColor_%s',b'r_dwWaterFlowDebug',b'r_dwWaterNorway',b'r_dwWaterDamNight',b'r_dwWaterPlanar',b'r_dwWaterPlanarQuality',b'r_dwWaterDamRipple',b'r_flareGpuVisibility',b'flare_batch_dispatches'))
 for shader in VOLUMETRIC_SHADERS:
     n=f'SP/code/rend2/glsl/{shader}.glsl'
     assert digest(sources[n])==prior[n]==m['embedded_shader_source_sha256'][n]
 out=Path('dist');out.mkdir()
-name='DarkWolf_Rend2_Advanced_Water_V3B_1_Test_Win64'
-source_name='DarkWolf_Rend2_Advanced_Water_V3B_1_Exact_Source'
+name='DarkWolf_Rend2_Advanced_Water_V3B_2_Test_Win64'
+source_name='DarkWolf_Rend2_Advanced_Water_V3B_2_Exact_Source'
 source_file=out/(source_name+'.tar.gz')
 new_index=checksum_index(sources)
 extra={p.relative_to(src).as_posix():p.read_bytes() for p in (src/'integration').rglob('*') if p.is_file()}
 for p in Path('integration/enhanced-water-v2').glob('*.py'):
     extra['integration/enhanced-water-v2/'+p.name]=p.read_bytes()
 write_source_archive(source_file,{**sources,**extra,'SOURCE_SHA256SUMS.txt':new_index},root=source_name)
-report="""# DarkWolf Rend2 Advanced Water V3B.1 TEST — legacy/planar isolation, Norway and night Dam
-Protected Run 46628727827; V3A.1 reference 46813510551; V3B reflection reference 46843675379. Verified byte-identical V3A.1 shader sources in separate legacy programs, unchanged UV equations, world batch clock reconstructed from refdef.time. Planar 0 selects legacy except explicit FlowDebug 1; Planar 1 separate planar program with fallback to legacy; Planar 2 raw capture. FlowDebug 1 visualizes sampled slopes and logs affine rows; 2 logs only; 0 normal. Norway exact material profile 5 default on, WaterNorway 0 opt-out, guarded depth state; actual material stage/deform/geometry coverage unconfirmed. WaterDamNight 1 neutral dark body, dark planar ambient fallback; 0 original palette. No speed increase. Scoped backend restore, camera-basis normal distortion, blend weight 0.65. FBO limit 96 preserved. One reflection plane, visible-list geometry only, no sky reflection. Game runtime, quality and performance acceptance pending. No promotion.
+report="""# DarkWolf Rend2 Advanced Water V3B.2 TEST — Map Water Color
+Protected Run 46628727827; accepted-with-residual-motion-limitation reference V3B.1 Run 46869184736. Only change versus reconstructed V3B.1: map-specific archived body RGB cvars for baseout, dam, dig, factory, forest, norway, sfm, swf, village1, village2, xlabs. Example: r_dwWaterColor_forest "80 120 105"; default restores V3B.1 palette. Strict 0..255 sRGB converted to linear, cached on modification; invalid values use default. Applies to both existing legacy and planar water programs after map preset and before uniform upload; no change to alpha, absorption coefficients, reflected geometry, animation, FBO or GLSL. Only active enhanced water surfaces are affected. Tone mapping, reflection, fog and lighting affect final appearance. No promotion; color runtime acceptance pending.
 """
-manifest={'status':'ADVANCED_WATER_V3B_1_TEST','base_run':46628727827,'base_commit':m['promotion_commit'],'build_run':int(os.environ['GITHUB_RUN_ID']),'build_commit':os.environ['GITHUB_SHA'],'base_zip_sha256':digest(Path('incoming/base.zip').read_bytes()),'changed_source_paths':sorted(changed),'changed_runtime_files':[module],'unchanged_runtime_sha256':{n:digest(d) for n,d in runtime.items() if n!=module},'changed_runtime_sha256':{module:digest(runtime[module])},'binary_and_import_audit':audit,'milestone':'V3B.1','planar_reflection':'EXPERIMENTAL_VISIBLE_LIST_SINGLE_PLANE_OPT_IN','screen_space_refraction':'EXPERIMENTAL_OPT_IN_TRANSPARENT_ONLY','reference_run':46843675379,'flow_reference_run':46813510551,'visual_acceptance':'PENDING','performance':'NOT_RUN','source_index_sha256':digest(new_index),'source_archive_sha256':digest(source_file.read_bytes())}
+manifest={'status':'ADVANCED_WATER_V3B_2_TEST','base_run':46628727827,'base_commit':m['promotion_commit'],'build_run':int(os.environ['GITHUB_RUN_ID']),'build_commit':os.environ['GITHUB_SHA'],'base_zip_sha256':digest(Path('incoming/base.zip').read_bytes()),'changed_source_paths':sorted(changed),'changed_runtime_files':[module],'unchanged_runtime_sha256':{n:digest(d) for n,d in runtime.items() if n!=module},'changed_runtime_sha256':{module:digest(runtime[module])},'binary_and_import_audit':audit,'milestone':'V3B.2','planar_reflection':'EXPERIMENTAL_VISIBLE_LIST_SINGLE_PLANE_OPT_IN','screen_space_refraction':'EXPERIMENTAL_OPT_IN_TRANSPARENT_ONLY','reference_run':46869184736,'flow_reference_run':46813510551,'visual_acceptance':'PENDING','performance':'NOT_RUN','source_index_sha256':digest(new_index),'source_archive_sha256':digest(source_file.read_bytes())}
 clean={n:d for n,d in base.items() if n not in {'SHA256SUMS.txt','PRODUCTION_MANIFEST.json','PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md','README_RU.md','CHANGELOG_RU.md'}}
 clean.update(runtime)
 clean['docs/WATER_BASE_PRODUCTION_MANIFEST.json']=base['PRODUCTION_MANIFEST.json']
 clean['README_RU.md']=report.encode()
 clean['CHANGELOG_RU.md']=(report+'\n'+base['CHANGELOG_RU.md'].decode()).encode()
-clean['WATER_V3B_1_TEST_MANIFEST.json']=(json.dumps(manifest,indent=2)+'\n').encode()
+clean['WATER_V3B_2_TEST_MANIFEST.json']=(json.dumps(manifest,indent=2)+'\n').encode()
 clean['SHA256SUMS.txt']=checksum_index(clean)
 write_zip(out/(name+'.zip'),clean,root=name)
 assert unpack(out/(name+'.zip'))==clean
-(out/'WATER_V3B_1_TEST_MANIFEST.json').write_bytes(clean['WATER_V3B_1_TEST_MANIFEST.json'])
-(out/'WATER_V3B_1_REPORT.md').write_text(report)
+(out/'WATER_V3B_2_TEST_MANIFEST.json').write_bytes(clean['WATER_V3B_2_TEST_MANIFEST.json'])
+(out/'WATER_V3B_2_REPORT.md').write_text(report)
 (out/'SHA256SUMS.txt').write_bytes(checksum_index({p.name:p.read_bytes() for p in out.iterdir()}))
 print('PASS: only Rend2 DLL changed; protected runtime and shaders preserved.')
