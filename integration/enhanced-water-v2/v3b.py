@@ -206,7 +206,6 @@ edit('tr_backend.c','\tfor (i = 0, drawSurf = drawSurfs ; i < numDrawSurfs ; i++
 edit('tr_backend.c','const void\t*RB_DrawSurfs( const void *data ) {','''static void DW_RenderPlanarView(const drawSurfsCommand_t *cmd)
 {
     FBO_t *previous=glState.currentFBO;
-    GLfloat clear[4];
     static char lastMap[MAX_QPATH];
     static int lastMode=-1;
     tr.dwWaterReflectionValid=qfalse;
@@ -221,11 +220,10 @@ edit('tr_backend.c','const void\t*RB_DrawSurfs( const void *data ) {','''static 
     GL_State(GLS_DEFAULT);
     qglDepthRange(0,1);
     qglColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
-    /* State query only, not pixel readback; restore exactly for Portal Sky. */
-    qglGetFloatv(GL_COLOR_CLEAR_VALUE,clear);
-    qglClearColor(0,0,0,0);
+    /* Preserve the shared clear color. Empty texels are rejected by the
+       independent depth attachment, so no clear-color state query or change
+       is needed. qglGetFloatv is absent from this renderer's dispatch table. */
     qglClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
-    qglClearColor(clear[0],clear[1],clear[2],clear[3]);
     RB_RenderDrawSurfList(cmd->drawSurfs,cmd->numDrawSurfs);
     FBO_Bind(previous);
     qglColorMask(!backEnd.colorMask[0],!backEnd.colorMask[1],!backEnd.colorMask[2],!backEnd.colorMask[3]);

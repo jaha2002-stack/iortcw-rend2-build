@@ -28,6 +28,7 @@ assert 'R_RenderView(' not in s and 'R_AddDrawSurfCmd(drawSurfs,count)' in s
 assert 'dwWaterReflectionQueuedFrame==tr.frameCount' in s and 'R_SetupProjectionZ' in s
 s=b[b.index('static void DW_RenderPlanarView'):b.index('const void\t*RB_DrawSurfs(')]
 assert 'RB_RenderDrawSurfList' in s and 'FBO_Bind(previous)' in s
+assert 'qglGetFloatv(' not in s and 'qglClearColor(' not in s
 assert not any(x in s for x in ['RB_RenderFlares','RB_DrawSun','FBO_FastBlit','RB_BeginDrawingView','glFinish','glReadPixels'])
 assert 'dwWaterReflectionFrame==backEnd.viewParms.frameCount' in w
 assert 'dwWaterReflectionScene==backEnd.viewParms.frameSceneNum' in w
