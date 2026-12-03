@@ -1,0 +1,10 @@
+# DarkWolf Rend2 — Universal Edge Specular V1 TEST
+Protected Run 46877252512 / 7acdc980c362fa99b469ee01d1be9f11f239ec32. No promotion.
+Видео SWF показывает зависимый от угла блеск кушетки. Проверенный пробел в коде: REF-1 mask=10 ограничивает только mineral/metal; прочие fallback-классы могут получать полный cubemap scale 1.0, включая unknown/fabric/wood. Связь с конкретной кушеткой пока не доказана: оригинальные PK3 и фактические пользовательские CVAR не доступны в исходном архиве.
+Кандидат ограничивает только угловую составляющую полного legacy cubemap отражения непрозрачных статических fallback-материалов без авторского specular. При NE и macroNE >=0.32 исходное отражение сохранено; ниже 0.04 применяется существующий коэффициент класса. PBR, explicit/auto maps, metal/glass/ceramic, анимированные модели, first person, маскированные/прозрачные материалы, вода, direct lighting, GI и уже принятые REF-1 классы не изменяются. Без дополнительных выборок текстур или проходов.
+## Проверка
+Установить тест в отдельную копию защищённой игры, оставить оригинальные PK3 и сохранить пользовательский wolfconfig.cfg/autoexec.cfg, индивидуальные RGB воды. Не заменять Clean Production.
+- r_dwEdgeSpecularFix 0; vid_restart — исходное поведение.
+- r_dwEdgeSpecularFix 1; vid_restart — кандидат (по умолчанию).
+- r_dwEdgeSpecularFix 2; vid_restart — только диагностика: исключает итоговый specular cubemap из LightAll, сохраняя diffuse GI и direct lighting. Не использовать как постоянное решение. Вернуть 1.
+Повторить одинаковые позиции SWF с поворотом/приближением. Если 2 убирает блик, а 1 нет — уточнить материал и происхождение карты отражения. Если 2 не убирает — исследовать direct specular, legacy tcGen environment, POM, depth overlap, CAS/SSGI; не продвигать V1. Проверить metal/glass, оружие, тени, лампы и факелы, взрывы, огонь персонажей и огнемёт, воду Forest/Dam/Norway с индивидуальными цветами, сохранения и переходы. A/B/A на одной сцене, минимум 60 секунд каждый режим, сравнить median/p95/p99 frametime и 1% low. Visual/performance acceptance PENDING.
