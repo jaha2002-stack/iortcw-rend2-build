@@ -19,7 +19,7 @@ edit('tr_image.c','''        /* Independent half-resolution glass capture; no wa
             int gw=MAX(1,quality==0?width/2:quality==1?width*3/4:width);
             int gh=MAX(1,quality==0?height/2:quality==1?height*3/4:height);''')
 edit('tr_fbo.c','''        if (R_CheckFBO(f)) tr.dwGlassFbo=f;
-        ri.Printf(PRINT_ALL,"DW Glass V1 FBO=%d size=%dx%d\n",!!tr.dwGlassFbo,f->width,f->height);''','''        if (R_CheckFBO(f)) tr.dwGlassFbo=f;
+        ri.Printf(PRINT_ALL,"DW Glass V1 FBO=%d size=%dx%d\\n",!!tr.dwGlassFbo,f->width,f->height);''','''        if (R_CheckFBO(f)) tr.dwGlassFbo=f;
         /* Dedicated same-size two-sample capture, resolved into original
            sampleable textures. Never modify main or water MSAA resources. */
         tr.dwGlassMsaaFbo=NULL;
