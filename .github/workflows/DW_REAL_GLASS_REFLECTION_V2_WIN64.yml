@@ -1,0 +1,84 @@
+name: DarkWolf Real Glass Reflection V2 TEST
+on:
+  push:
+    branches: [feature/dw-real-glass-reflection-v2-20261203]
+    paths: ['.github/workflows/DW_REAL_GLASS_REFLECTION_V2_WIN64.yml', 'integration/real-glass-reflection-v2/**']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  build:
+    if: github.ref == 'refs/heads/feature/dw-real-glass-reflection-v2-20261203'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-real-glass-reflection-v2-test-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify protected production and exact V1 test parent
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/47056528150" | jq -e '.conclusion=="success" and .head_sha=="314efbba5e46b4d09e20278af8d176676bd30667"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/47056528150/artifacts" | jq -e 'any(.artifacts[]; .id==15694858237 and .digest=="sha256:07cf076a71e98584ba64972f5ce2010a94f6e1e43fd1d7b8418e08ea78271e9c" and (.expired|not))'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/47107483524" | jq -e '.conclusion=="success" and .head_sha=="efb859b79cd14771a78a9347ceb3f8fd3897dd66"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/47107483524/artifacts" | jq -e 'any(.artifacts[]; .id==15720962779 and .digest=="sha256:ca24ee55cdd4e1f7aeea11722e38c45754821f03b0d194d8ed22db47a74c47a4" and (.expired|not))'
+          mkdir incoming source
+          gh run download 47107483524 -R "$GITHUB_REPOSITORY" -n DarkWolf_Rend2_Real_Glass_Reflection_V1_Test -D incoming
+          (cd incoming && sha256sum -c SHA256SUMS.txt)
+          mv incoming/*Test_Win64.zip incoming/base.zip
+          mv incoming/*Exact_Source.tar.gz incoming/source.tar.gz
+          echo '0ee2f9ec8e462d1cba392788ca2e99ed35029b9f9e13c5f8f3b0dafe28d30083  incoming/base.zip' | sha256sum -c
+          echo 'd7a1681c1c78b2452e92814021895839befef46fc2e1b8549d61dac2669dd400  incoming/source.tar.gz' | sha256sum -c
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+      - name: Apply isolated glass patch
+        run: |
+          python3 -B integration/real-glass-reflection-v2/apply.py
+      - name: Install toolchain
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -y --no-install-recommends install gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 build-essential jq glslang-tools
+      - name: Validate glass, water and MSAA shader permutations
+        run: |
+          mkdir -p logs
+          python3 -B integration/real-glass-reflection/validate.py
+          python3 -B integration/msaa-edge-v2-production/validate.py
+          python3 -B integration/enhanced-water-v2/validate.py
+          python3 -B integration/enhanced-water-v2/validate.py dwwaterlegacy
+          python3 -B integration/water-reflection-stability/test.py
+      - name: Compile Win64 renderer with production flags
+        run: |
+          make -C source/SP -j4 release VERSION=1.51d-SP_DarkWolf-Lamp-Control-V12-Exact-Visible PLATFORM=mingw32 ARCH=x86_64 BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 BUILD_GAME_QVM=0 BUILD_BASEGAME=1 BUILD_RENDERER_REND2=1 USE_RENDERER_DLOPEN=1 CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix WINDRES=x86_64-w64-mingw32-windres > logs/win64.log 2>&1 || { tail -150 logs/win64.log; exit 1; }
+          find source/SP/build/release-mingw32-x86_64 -name renderer_sp_rend2_x64.dll -exec x86_64-w64-mingw32-strip --strip-debug {} +
+      - name: Verify and package test only
+        run: |
+          python3 -B integration/real-glass-reflection-v2/package.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Real_Glass_Reflection_V2_Test
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: Real_Glass_Reflection_V2_Build_Log
+          path: logs/win64.log
+          if-no-files-found: ignore
+      - name: Publish verified test prerelease
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --title 'DarkWolf Rend2 — Real Glass Reflection V2 TEST (Win64)' --notes 'Protected Run 47056528150. Exact V1 parent 47107483524. Independent Entity Visibility and Stable Reflections. Only Rend2 renderer replaced. No promotion. Visual and performance acceptance pending.' dist/*
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name==$tag) | .id')"
+          test -n "$id"
+          api="repos/$GITHUB_REPOSITORY/releases/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha and (.assets|length)==5'
+          for f in dist/*; do
+            expected="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            gh api "$api" | jq -e --arg n "$(basename "$f")" --arg d "$expected" 'any(.assets[]; .name==$n and .digest==$d and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
+          gh api "$api" | jq -e '.draft==false and .prerelease==true'
