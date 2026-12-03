@@ -119,7 +119,7 @@ edit('tr_main.c','''        tr.dwWaterReflectionQueued=qtrue;
 # but the reflected frustum. No R_MarkLeaves, R_AddWorldSurface, R_DlightSurface,
 # R_AddEntitySurface, view counters, shared visibility bits or shadow updates.
 edit('tr_world.c','''/*
-=============
+===============
 R_MarkLeaves''','''/* Water-only, read-only reflected visibility. BSP traversal is bounded by
    four reflected side planes and connected/PVS leaves of the real eye.
    Deduplication and output storage are private to the reflection command. */
@@ -257,7 +257,7 @@ int R_DWBuildReflectionList(const viewParms_t *view,const drawSurf_t *mainList,i
 }
 
 /*
-=============
+===============
 R_MarkLeaves''')
 edit('tr_dw_water.inc','    planarControls[0]=nightDam?1.0f:0.0f;','''    planarControls[0]=nightDam?1.0f:0.0f;
     planarControls[1]=r_dwWaterReflectStable && r_dwWaterReflectStable->integer?1.0f:0.0f;''')
