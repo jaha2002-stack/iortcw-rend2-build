@@ -1,5 +1,5 @@
 diff --git a/SP/code/rend2/tr_backend.c b/SP/code/rend2/tr_backend.c
-index 5e74c48..74d4401 100644
+index 5e74c48..fe4ae74 100644
 --- a/SP/code/rend2/tr_backend.c
 +++ b/SP/code/rend2/tr_backend.c
 @@ -2246,9 +2246,12 @@ static void DW_RenderGlassView(const drawSurfsCommand_t *cmd) {
@@ -16,7 +16,27 @@ index 5e74c48..74d4401 100644
      FBO_Bind(previous);qglColorMask(!backEnd.colorMask[0],!backEnd.colorMask[1],!backEnd.colorMask[2],!backEnd.colorMask[3]);
      tr.dwGlassFrame[slot]=cmd->viewParms.frameCount;tr.dwGlassScene[slot]=cmd->viewParms.frameSceneNum;
      VectorCopy(cmd->viewParms.portalPlane.normal,tr.dwGlassPlane[slot]);tr.dwGlassPlane[slot][3]=cmd->viewParms.portalPlane.dist-0.25f;
-@@ -11158,6 +11161,9 @@ void RB_ExecuteRenderCommands( const void *data ) {
+@@ -2354,6 +2357,7 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 	if (glRefConfig.framebufferObject && !(backEnd.refdef.rdflags & RDF_NOWORLDMODEL) && (r_depthPrepass->integer || isShadowView))
+ 	{
+ 		FBO_t *oldFbo = glState.currentFBO;
++		dwPerfScope_t depthPerf = {0};
+ 		vec4_t viewInfo;
+ 
+ 		VectorSet4(viewInfo, backEnd.viewParms.zFar / r_znear->value, backEnd.viewParms.zFar, 0.0, 0.0);
+@@ -2372,7 +2376,11 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 			qglColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+ 		}
+ 
++		if (!isShadowView)
++			depthPerf = DwPerfBegin(DW_PERF_DEPTH_PREPASS, qtrue);
+ 		RB_RenderDrawSurfList( cmd->drawSurfs, cmd->numDrawSurfs );
++		if (!isShadowView)
++			DwPerfEnd(depthPerf);
+ 
+ 		// REND2_GI_2_V1_5_SCENE_ENTITY_WORLD_MASK
+ 		if (!isShadowView && r_ssgi && r_ssgi->integer && tr.ssgiEntityDepthFbo)
+@@ -11158,6 +11166,9 @@ void RB_ExecuteRenderCommands( const void *data ) {
              else if ((flags & (VPF_DEPTHSHADOW | VPF_ORTHOGRAPHIC)) ==
                  (VPF_DEPTHSHADOW | VPF_ORTHOGRAPHIC)) kind = DW_PERF_DRAW_CSM;
              else if (sceneFlags & RDF_SKYBOXPORTAL) kind = DW_PERF_DRAW_SKY;
@@ -39,21 +59,31 @@ index 904fb40..c791789 100644
  	*( int * )( cmdList->cmds + cmdList->used ) = RC_END_OF_LIST;
  
 diff --git a/SP/code/rend2/tr_dw_perf.inc b/SP/code/rend2/tr_dw_perf.inc
-index a37cd45..8b04283 100644
+index a37cd45..482c057 100644
 --- a/SP/code/rend2/tr_dw_perf.inc
 +++ b/SP/code/rend2/tr_dw_perf.inc
-@@ -24,7 +24,9 @@ static const char *const dwPerfNames[] = {
+@@ -24,7 +24,10 @@ static const char *const dwPerfNames[] = {
      "draw_world_shadow", "draw_fire_shadow", "draw_csm", "draw_other", "copy_shadow",
      "resolve", "ssao_ssgi", "bloom_extract", "sun_vol", "local_vol", "fire_vol",
      "tonemap", "bloom_final", "sun_rays", "final_fx", "finish_gl", "present", "flare_readback",
 -    "gpu_flare_test", "gpu_flare_draw"
 +    "gpu_flare_test", "gpu_flare_draw",
 +    "front_glass", "front_water", "draw_glass", "draw_water",
-+    "glass_resolve", "water_capture", "sun_query_wait", "point_pool_grow"
++    "glass_resolve", "water_capture", "sun_query_wait", "point_pool_grow",
++    "front_static_lights", "front_fixture_rules", "depth_prepass"
  };
  
  static dwPerfFile_t dwRenderLog, dwGpuLog;
-@@ -52,6 +54,7 @@ static unsigned int dwCounts[DW_PERF_COUNTERS];
+@@ -44,7 +47,7 @@ static PFNGLGETQUERYOBJECTUI64VPROC dwQueryResult;
+ static dwGpuFrame_t dwGpuFrames[DW_PERF_PENDING];
+ static dwGpuFrame_t *dwGpuCurrent;
+ static unsigned int dwRenderFrame;
+-static int dwRenderStamp, dwRenderFlush, dwSettingsStamp;
++static int dwRenderStamp, dwRenderFlush, dwSettingsStamp, dwMemoryStamp;
+ static uint64_t dwRenderStart, dwLastPresent;
+ static double dwCollectMs;
+ static double dwCpuTimes[DW_PERF_COUNT];
+@@ -52,6 +55,7 @@ static unsigned int dwCounts[DW_PERF_COUNTERS];
  static float dwCamera[3];
  static int dwSceneLights, dwSceneEntities, dwSceneSurfaces;
  static int dwDrawStoragePeak, dwDrawStorageCapacity, dwDrawStorageGrowths;
@@ -61,7 +91,7 @@ index a37cd45..8b04283 100644
  static qboolean dwRenderActive;
  static unsigned int dwFlareEvents[DW_FLARE_EVENTS];
  static int dwFlareRequestedMode, dwFlareActualMode;
-@@ -92,6 +95,8 @@ static void DwPerfHeader(dwPerfFile_t *file, const char *prefix)
+@@ -92,6 +96,8 @@ static void DwPerfHeader(dwPerfFile_t *file, const char *prefix)
          DwPerfWrite(file, "\t%s_ms", dwPerfNames[i]);
      if (file == &dwRenderLog)
          DwPerfWrite(file, "\tpresent_interval_ms\tquery_collect_cpu_ms\tworld_cache_hits\tworld_cache_late_hits\tworld_cache_capture_attempts\tflare_mode_requested\tflare_mode_view\tflare_path\tflare_gpu_tests\tflare_gpu_draws\tflare_gpu_fallback_views\tflare_gpu_init\tflare_gpu_errors\tflare_gpu_prior_errors\tflare_gpu_pressure\tflare_batch_dispatches\tflare_batch_vertices\tflare_batch_copies");
@@ -70,7 +100,7 @@ index a37cd45..8b04283 100644
      DwPerfWrite(file, "\n");
      DwPerfFlush(file);
  }
-@@ -146,7 +151,11 @@ static void DwRenderSettings(void)
+@@ -146,7 +152,12 @@ static void DwRenderSettings(void)
          "r_volumetricLocalSamples", "r_volumetricLocalLampMaxActive", "r_volumetricFire",
          "r_volumetricFireMode", "r_volumetricFireMaxActive", "r_dlightMode",
          "r_dlightShadowMaxLights", "r_dlightShadowMapSize", "r_shadowCascadeZFar",
@@ -79,19 +109,22 @@ index a37cd45..8b04283 100644
 +        "r_dwGlassReflection", "r_dwGlassPlanes", "r_dwGlassQuality", "r_dwGlassEntityVisibility",
 +        "r_dwWaterMode", "r_dwWaterPlanar", "r_dwWaterPlanarQuality", "r_dwWaterOptics",
 +        "r_dwWorldCutoutAA", "r_dwAlphaCutoutEdgeFix", "r_dwMsaaEdgeFix",
-+        "r_forceSun", "r_fbo", "r_displayRefresh", "r_fullscreen", "r_dlightWorldContainment"
++        "r_forceSun", "r_ext_framebuffer_object", "r_displayRefresh", "r_fullscreen",
++        "r_dlightWorldContainment", "r_dwA2C"
      };
      unsigned int i;
      DwPerfWrite(&dwRenderLog, "settings\t%u\t%d\t", dwRenderFrame, dwRenderStamp);
-@@ -177,6 +186,7 @@ void DwPerfRenderInit(void)
+@@ -177,7 +188,9 @@ void DwPerfRenderInit(void)
          "surface_buffer_growths\tquery_status\tcpu_elapsed_ms");
      DwPerfWrite(&dwRenderLog, "device\t%d\t%d\t%d\t%s\t%s\t%s\n", ri.Milliseconds(), glConfig.vidWidth,
          glConfig.vidHeight, glConfig.vendor_string, glConfig.renderer_string, glConfig.version_string);
 +    DwPerfPointShadowPool();
      dwSettingsStamp = -5000;
++    dwMemoryStamp = ri.Milliseconds();
      dwLastPresent = 0;
      {
-@@ -285,6 +295,7 @@ void DwPerfRenderBegin(void)
+         int major = 0, minor = 0;
+@@ -285,6 +298,7 @@ void DwPerfRenderBegin(void)
      memset(dwCamera, 0, sizeof(dwCamera));
      dwSceneLights = dwSceneEntities = dwSceneSurfaces = 0;
      dwDrawStoragePeak = dwDrawStorageCapacity = dwDrawStorageGrowths = 0;
@@ -99,7 +132,7 @@ index a37cd45..8b04283 100644
      dwCollectMs = 0;
      if (!dwQueryCounter)
          return;
-@@ -336,6 +347,25 @@ void DwPerfDrawStorageGrowth(int previousCapacity, int capacity)
+@@ -336,6 +350,41 @@ void DwPerfDrawStorageGrowth(int previousCapacity, int capacity)
      DwPerfFlush(&dwRenderLog);
  }
  
@@ -122,10 +155,26 @@ index a37cd45..8b04283 100644
 +    }
 +}
 +
++static void DwPerfDriverMemory(int now)
++{
++    GLint availableKiB = -1, evictions = -1, evictedKiB = -1;
++    uint64_t start;
++    if (glRefConfig.memInfo != MI_NVX || now - dwMemoryStamp < 2000)
++        return;
++    dwMemoryStamp = now;
++    start = SDL_GetPerformanceCounter();
++    qglGetIntegerv(GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX, &availableKiB);
++    qglGetIntegerv(GL_GPU_MEMORY_INFO_EVICTION_COUNT_NVX, &evictions);
++    qglGetIntegerv(GL_GPU_MEMORY_INFO_EVICTED_MEMORY_NVX, &evictedKiB);
++    DwPerfWrite(&dwRenderLog, "nvx_memory\t%u\t%d\t%d\t%d\t%d\t%.3f\n",
++        dwRenderFrame, now, availableKiB, evictions, evictedKiB,
++        DwPerfMilliseconds(start, SDL_GetPerformanceCounter()));
++}
++
  void DwPerfRenderEnd(void)
  {
      int now, i;
-@@ -365,6 +395,9 @@ void DwPerfRenderEnd(void)
+@@ -365,6 +414,9 @@ void DwPerfRenderEnd(void)
              (dwCounts[DW_PERF_FLARE_READ] ? "legacy" : "none"));
      for (i = 0; i < DW_FLARE_EVENTS; ++i)
          DwPerfWrite(&dwRenderLog, "\t%u", dwFlareEvents[i]);
@@ -135,6 +184,14 @@ index a37cd45..8b04283 100644
      DwPerfWrite(&dwRenderLog, "\n");
      if (dwGpuCurrent) {
          dwGpuCurrent->pending = dwGpuCurrent->lastEnd >= 0;
+@@ -374,6 +426,7 @@ void DwPerfRenderEnd(void)
+     dwRenderActive = qfalse;
+ 
+     now = ri.Milliseconds();
++    DwPerfDriverMemory(now);
+     if (now - dwSettingsStamp >= 5000) {
+         DwRenderSettings();
+         dwSettingsStamp = now;
 diff --git a/SP/code/rend2/tr_dw_water.inc b/SP/code/rend2/tr_dw_water.inc
 index 5f30536..18c058d 100644
 --- a/SP/code/rend2/tr_dw_water.inc
@@ -224,7 +281,7 @@ index b4d08b5..596bdaf 100644
  		{
  			image_t *cube = R_CreateImage(va("*dlightWorld%i", x), NULL,
 diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
-index eb09a5a..2d73598 100644
+index eb09a5a..7a11581 100644
 --- a/SP/code/rend2/tr_local.h
 +++ b/SP/code/rend2/tr_local.h
 @@ -1860,6 +1860,7 @@ typedef struct {
@@ -244,16 +301,17 @@ index eb09a5a..2d73598 100644
  int		R_SumOfUsedImages( void );
  void	R_InitSkins( void );
  skin_t	*R_GetSkinByHandle( qhandle_t hSkin );
-@@ -3398,6 +3401,8 @@ typedef enum {
+@@ -3398,6 +3401,9 @@ typedef enum {
      DW_PERF_TONEMAP, DW_PERF_BLOOM_FINAL, DW_PERF_SUN_RAYS, DW_PERF_FINAL_FX,
      DW_PERF_FINISH, DW_PERF_PRESENT, DW_PERF_FLARE_READ,
      DW_PERF_GPU_FLARE_TEST, DW_PERF_GPU_FLARE_DRAW,
 +    DW_PERF_FRONT_GLASS, DW_PERF_FRONT_WATER, DW_PERF_DRAW_GLASS, DW_PERF_DRAW_WATER,
 +    DW_PERF_GLASS_RESOLVE, DW_PERF_WATER_CAPTURE, DW_PERF_SUN_QUERY, DW_PERF_POINT_POOL_GROW,
++    DW_PERF_FRONT_STATIC_LIGHTS, DW_PERF_FRONT_FIXTURE_RULES, DW_PERF_DEPTH_PREPASS,
      DW_PERF_COUNT, DW_PERF_DROP, DW_PERF_LOCAL_PASS, DW_PERF_FIRE_PASS,
      DW_PERF_CACHE_HIT, DW_PERF_CACHE_LATE_HIT, DW_PERF_CACHE_CAPTURE, DW_PERF_COUNTERS
  } dwPerfStage_t;
-@@ -3414,6 +3419,8 @@ void DwPerfRenderEnd(void);
+@@ -3414,6 +3420,8 @@ void DwPerfRenderEnd(void);
  void DwPerfScene(void);
  void DwPerfDrawStorageUsage(int total, int capacity);
  void DwPerfDrawStorageGrowth(int previousCapacity, int capacity);
@@ -321,3 +379,28 @@ index 3d71f30..4320b4a 100644
  	return sampleCount > 0;
  }
  
+diff --git a/SP/code/rend2/tr_scene.c b/SP/code/rend2/tr_scene.c
+index 6bc52ae..1b526cd 100644
+--- a/SP/code/rend2/tr_scene.c
++++ b/SP/code/rend2/tr_scene.c
+@@ -6924,9 +6924,17 @@ void RE_RenderScene( const refdef_t *fd ) {
+ 	dlightDiagInjectedIndex = R_AddDlightDiagnosticSource(fd);
+ 	// REND2_STATIC_LIGHT_PROMOTION_POC_V9_0: append at most two selected static BSP lights
+ 	// before RE_BeginScene snapshots the current scene dlight range.
+-	R_StaticPromoteFrame(fd);
+-	R_IFLC_Frame(fd);
+-	R_ELSS_Frame(fd);
++	{
++		dwPerfScope_t lights = DwPerfBegin(DW_PERF_FRONT_STATIC_LIGHTS, qfalse);
++		R_StaticPromoteFrame(fd);
++		DwPerfEnd(lights);
++	}
++	{
++		dwPerfScope_t fixtures = DwPerfBegin(DW_PERF_FRONT_FIXTURE_RULES, qfalse);
++		R_IFLC_Frame(fd);
++		R_ELSS_Frame(fd);
++		DwPerfEnd(fixtures);
++	}
+ 
+ 	RE_BeginScene(fd);
+ 	R_DarkWolfAssignPhysicalElectricOwnerIds(); // metadata only; Direct DLight is unchanged

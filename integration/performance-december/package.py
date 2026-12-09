@@ -22,7 +22,7 @@ RENDERER = 'renderer_sp_rend2_x64.dll'
 DIAGNOSTIC_EXE = 'ioWolfSP_Diagnostics.x64.exe'
 CHANGED = {f'SP/code/rend2/{name}' for name in (
     'tr_backend.c', 'tr_cmds.c', 'tr_dw_perf.inc', 'tr_dw_water.inc',
-    'tr_image.c', 'tr_local.h', 'tr_main.c', 'tr_postprocess.c',
+    'tr_image.c', 'tr_local.h', 'tr_main.c', 'tr_postprocess.c', 'tr_scene.c',
 )}
 ZIP_NAME = 'DarkWolf_Rend2_Performance_20261209_Test_Win64'
 
