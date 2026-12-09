@@ -1,4 +1,4 @@
-param([string]$HomePath, [ValidateSet('fix', 'control')][string]$FlareChecks = 'fix')
+param([string]$HomePath, [ValidateSet('fence', 'control')][string]$FlareChecks = 'fence')
 $ErrorActionPreference = 'Stop'
 $Root = $PSScriptRoot
 $Game = Join-Path $Root 'ioWolfSP_Diagnostics.x64.exe'
@@ -25,7 +25,7 @@ $Utc = $Started.ToUniversalTime().ToString('o')
 $env:DARKWOLF_PERF_DIR = $Session
 $env:DARKWOLF_PERF_SHADOW_POOL = 'budgeted'
 $env:DARKWOLF_PERF_NVX = '0'
-$FrameChecksEnabled = [int]($FlareChecks -eq 'fix')
+$FrameChecksEnabled = 2 * [int]($FlareChecks -eq 'fence')
 $launch = ('+set fs_basepath "{0}" +set fs_homepath "{1}" +set cl_renderer rend2 +set r_renderer rend2 +set com_recommendedSet 1 +set r_dwSunRaysGpuQuery 1 +set r_flareGpuVisibility 2 +set r_dwFlareFrameErrors {2}' -f $Root, $GameHome, $FrameChecksEnabled)
 $proc = Start-Process -FilePath $Game -ArgumentList $launch -WorkingDirectory $Root -PassThru
 Remove-Item Env:DARKWOLF_PERF_DIR, Env:DARKWOLF_PERF_SHADOW_POOL, Env:DARKWOLF_PERF_NVX
