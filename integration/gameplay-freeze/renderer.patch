@@ -28,7 +28,7 @@ index 9d25e4d..4d9bedc 100644
  QGL_ARB_framebuffer_object_PROCS;
  QGL_ARB_vertex_array_object_PROCS;
 diff --git a/SP/code/rend2/tr_backend.c b/SP/code/rend2/tr_backend.c
-index fe4ae74..417443d 100644
+index fe4ae74..61aadd3 100644
 --- a/SP/code/rend2/tr_backend.c
 +++ b/SP/code/rend2/tr_backend.c
 @@ -2261,6 +2261,8 @@ const void	*RB_DrawSurfs( const void *data ) {
@@ -151,7 +151,7 @@ index fe4ae74..417443d 100644
  
  	GLimp_LogComment( "***************** RB_SwapBuffers *****************\n\n\n" );
  
-+	RB_GPUFlareFenceFrame();
++	RB_GPUFlareMarkFrame();
  	{
  		dwPerfScope_t scope = DwPerfBegin(DW_PERF_PRESENT, qfalse);
  		GLimp_EndFrame();
@@ -166,12 +166,12 @@ index fe4ae74..417443d 100644
  	int		t1, t2;
  
 +	if (*(const int *)PADP(data, sizeof(void *)) != RC_END_OF_LIST)
-+		RB_GPUFlareInvalidateFence();
++		RB_GPUFlareInvalidateMarker();
  	t1 = ri.Milliseconds ();
  
  	while ( 1 ) {
 diff --git a/SP/code/rend2/tr_cmds.c b/SP/code/rend2/tr_cmds.c
-index c791789..98b4234 100644
+index c791789..a882e87 100644
 --- a/SP/code/rend2/tr_cmds.c
 +++ b/SP/code/rend2/tr_cmds.c
 @@ -397,6 +397,8 @@ void RE_BeginFrame( stereoFrame_t stereoFrame ) {
@@ -179,12 +179,12 @@ index c791789..98b4234 100644
  
  	DwPerfRenderBegin();
 +	if (stereoFrame != STEREO_RIGHT)
-+		RB_GPUFlarePollFence();
++		RB_GPUFlarePollMarker();
  	tr.frameCount++;
  	tr.frameSceneNum = 0;
  
 diff --git a/SP/code/rend2/tr_dw_perf.inc b/SP/code/rend2/tr_dw_perf.inc
-index 588b1c3..f0e0440 100644
+index 588b1c3..b4897c3 100644
 --- a/SP/code/rend2/tr_dw_perf.inc
 +++ b/SP/code/rend2/tr_dw_perf.inc
 @@ -27,7 +27,14 @@ static const char *const dwPerfNames[] = {
@@ -199,7 +199,7 @@ index 588b1c3..f0e0440 100644
 +    "flare_collect", "flare_setup", "flare_visibility_loop",
 +    "flare_metadata", "flare_gl_error_query", "flare_gl_state_reads",
 +    "flare_surface", "flare_tess_upload", "flare_tess_orphan", "flare_gl_end_check",
-+    "flare_fence_mark", "flare_fence_poll"
++    "flare_timestamp_mark", "flare_timestamp_poll"
  };
  
  static dwPerfFile_t dwRenderLog, dwGpuLog;
@@ -222,7 +222,7 @@ index 588b1c3..f0e0440 100644
      if (file == &dwRenderLog)
          DwPerfWrite(file, "\tglass_views\twater_views\tcommand_batches\tcommand_bytes_peak\tpoint_shadow_slots");
 +    if (file == &dwRenderLog)
-+        DwPerfWrite(file, "\tview_forward_x\tview_forward_y\tview_forward_z\tsun_gpu_mode\tsun_gpu_pending_views\tflare_deferred_batches\tflare_strict_rechecks\tflare_fence_pending\tflare_fence_ready\tflare_fence_failures");
++        DwPerfWrite(file, "\tview_forward_x\tview_forward_y\tview_forward_z\tsun_gpu_mode\tsun_gpu_pending_views\tflare_deferred_batches\tflare_strict_rechecks\tflare_timestamp_pending\tflare_timestamp_ready\tflare_timestamp_skipped");
      DwPerfWrite(file, "\n");
      DwPerfFlush(file);
  }
@@ -282,8 +282,8 @@ index 588b1c3..f0e0440 100644
 +        dwViewForward[0], dwViewForward[1], dwViewForward[2],
 +        r_dwSunRaysGpuQuery->integer, dwCounts[DW_PERF_SUN_QUERY_PENDING],
 +        dwCounts[DW_PERF_FLARE_DEFERRED_BATCH], dwCounts[DW_PERF_FLARE_STRICT_RECHECK],
-+        dwCounts[DW_PERF_FLARE_FENCE_PENDING], dwCounts[DW_PERF_FLARE_FENCE_READY],
-+        dwCounts[DW_PERF_FLARE_FENCE_FAILURE]);
++        dwCounts[DW_PERF_FLARE_TIMESTAMP_PENDING], dwCounts[DW_PERF_FLARE_TIMESTAMP_READY],
++        dwCounts[DW_PERF_FLARE_TIMESTAMP_SKIPPED]);
      DwPerfWrite(&dwRenderLog, "\n");
      if (dwGpuCurrent) {
          dwGpuCurrent->pending = dwGpuCurrent->lastEnd >= 0;
@@ -386,16 +386,14 @@ index 075f1e8..9ecf94b 100644
  	if ( !draw ) {
  		return;     // none visible
 diff --git a/SP/code/rend2/tr_gpu_flare.inc b/SP/code/rend2/tr_gpu_flare.inc
-index 03cfabe..9a84bd9 100644
+index 03cfabe..03753f9 100644
 --- a/SP/code/rend2/tr_gpu_flare.inc
 +++ b/SP/code/rend2/tr_gpu_flare.inc
-@@ -47,8 +47,14 @@ DW_GL(void, Uniform4fv, (GLint, GLsizei, const GLfloat *));
+@@ -47,8 +47,12 @@ DW_GL(void, Uniform4fv, (GLint, GLsizei, const GLfloat *));
  DW_GL(void, BeginTransformFeedback, (GLenum));
  DW_GL(void, EndTransformFeedback, (void));
  DW_GL(void, DrawArrays, (GLenum, GLint, GLsizei));
-+DW_GL(GLsync, FenceSync, (GLenum, GLbitfield));
-+DW_GL(GLenum, ClientWaitSync, (GLsync, GLbitfield, GLuint64));
-+DW_GL(void, DeleteSync, (GLsync));
++DW_GL(void, QueryCounter, (GLuint, GLenum));
  #undef DW_GL
 -static cvar_t *s_gpuFlareMode;
 +static cvar_t *s_gpuFlareMode, *s_gpuFlareFrameErrors;
@@ -405,13 +403,11 @@ index 03cfabe..9a84bd9 100644
  static GLuint s_gfProgram, s_gfVao, s_gfState, s_gfTexture, s_gfOut[3];
  static GLint s_gfUniform[13];
  static qboolean s_gfFailed, s_gfPressure, s_gfReportedFallback;
-@@ -91,23 +97,53 @@ static qboolean GF_Load(void)
+@@ -91,23 +95,51 @@ static qboolean GF_Load(void)
      LOAD(GetUniformLocation); LOAD(Uniform1i); LOAD(Uniform1f); LOAD(Uniform2i); LOAD(Uniform3fv); LOAD(Uniform4fv);
      LOAD(BeginTransformFeedback); LOAD(EndTransformFeedback); LOAD(DrawArrays);
  #undef LOAD
-+    dw_FenceSync = (dw_FenceSync_t)SDL_GL_GetProcAddress("glFenceSync");
-+    dw_ClientWaitSync = (dw_ClientWaitSync_t)SDL_GL_GetProcAddress("glClientWaitSync");
-+    dw_DeleteSync = (dw_DeleteSync_t)SDL_GL_GetProcAddress("glDeleteSync");
++    dw_QueryCounter = (dw_QueryCounter_t)SDL_GL_GetProcAddress("glQueryCounter");
      return qtrue;
  }
 -static qboolean GF_Errors(qboolean prior)
@@ -469,7 +465,7 @@ index 03cfabe..9a84bd9 100644
  static void GF_Restore(const gfGLState_t *g)
  {
      int i;
-@@ -123,10 +159,12 @@ static void GF_Restore(const gfGLState_t *g)
+@@ -123,10 +155,12 @@ static void GF_Restore(const gfGLState_t *g)
      dw_UseProgram(g->program);
      if(!g->discard) dw_Disable(GL_RASTERIZER_DISCARD);
  }
@@ -484,7 +480,7 @@ index 03cfabe..9a84bd9 100644
      dw_GetIntegerv(GL_CURRENT_PROGRAM,&g->program);
      dw_GetIntegerv(GL_VERTEX_ARRAY_BINDING,&g->vao);
      dw_GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&g->drawFbo);
-@@ -136,12 +174,15 @@ static qboolean GF_Save(gfGLState_t *g)
+@@ -136,12 +170,15 @@ static qboolean GF_Save(gfGLState_t *g)
      dw_GetIntegerv(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING,&g->tf);
      g->discard=dw_IsEnabled(GL_RASTERIZER_DISCARD);
      for(i=0;i<3;i++) dw_GetIntegeri_v(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING,i,&g->tfIndex[i]);
@@ -502,7 +498,7 @@ index 03cfabe..9a84bd9 100644
  }
  static void GF_BatchShutdown(void);
  void R_ShutdownGPUFlares(void)
-@@ -158,6 +199,8 @@ void R_ShutdownGPUFlares(void)
+@@ -158,6 +195,8 @@ void R_ShutdownGPUFlares(void)
      memset(s_gfOut,0,sizeof(s_gfOut));
      s_gfFailed=s_gfPressure=s_gfReportedFallback=qfalse;
      s_gfDraw=NULL;
@@ -511,7 +507,7 @@ index 03cfabe..9a84bd9 100644
  }
  static qboolean GF_Init(void)
  {
-@@ -168,7 +211,7 @@ static qboolean GF_Init(void)
+@@ -168,7 +207,7 @@ static qboolean GF_Init(void)
      if(s_gfFailed) return qfalse;
      if(s_gfProgram) return qtrue;
      if(!GF_Load()) return qfalse;
@@ -520,7 +516,7 @@ index 03cfabe..9a84bd9 100644
      sh=dw_CreateShader(GL_VERTEX_SHADER);
      dw_ShaderSource(sh,1,&s_gfSource,NULL); dw_CompileShader(sh);
      dw_GetShaderiv(sh,GL_COMPILE_STATUS,&ok);
-@@ -195,9 +238,9 @@ static qboolean GF_Init(void)
+@@ -195,9 +234,9 @@ static qboolean GF_Init(void)
      }
      dw_ActiveTexture(GL_TEXTURE1); dw_BindTexture(GL_TEXTURE_BUFFER,s_gfTexture);
      dw_TexBuffer(GL_TEXTURE_BUFFER,GL_RGBA32F,s_gfState);
@@ -532,7 +528,7 @@ index 03cfabe..9a84bd9 100644
      DwPerfFlareEvent(DW_FLARE_INIT,1);
      ri.Printf(PRINT_ALL,"PERF-02B GPU Flare: GL 3.2 transform feedback ready\n");
      return qtrue;
-@@ -240,13 +283,13 @@ static qboolean GF_Test(flare_t *f)
+@@ -240,13 +279,13 @@ static qboolean GF_Test(flare_t *f)
  {
      gfGLState_t g; qboolean ok;
      dwPerfScope_t scope;
@@ -549,7 +545,7 @@ index 03cfabe..9a84bd9 100644
      if(!ok) { GF_Fail("visibility dispatch"); return qfalse; }
      f->gpuHistory=qtrue; f->gpuReset=qfalse;
      f->drawIntensity=1.0f; /* actual fade is in the GPU buffer */
-@@ -298,6 +341,11 @@ fallback:
+@@ -298,6 +337,11 @@ fallback:
      if(!s_gfReportedFallback) { ri.Printf(PRINT_ALL,"PERF-02B: unsupported view/state; legacy fallback\n"); s_gfReportedFallback=qtrue; }
      return qfalse;
  }
@@ -561,7 +557,7 @@ index 03cfabe..9a84bd9 100644
  /* Called only immediately after the original tess upload. No changes to any
   * existing material, stage, blending, or vertex shader. */
  void RB_GPUFlareUpload(unsigned int attribBits)
-@@ -314,7 +362,7 @@ void RB_GPUFlareUpload(unsigned int attribBits)
+@@ -314,7 +358,7 @@ void RB_GPUFlareUpload(unsigned int attribBits)
      if(s_gpuFlareMode && s_gpuFlareMode->integer==2) {
          if(GF_BatchUpload(f,attribBits)) return;
          GF_BatchError("batch vertex upload");
@@ -570,7 +566,7 @@ index 03cfabe..9a84bd9 100644
          scope=DwPerfBegin(DW_PERF_GPU_FLARE_DRAW,qtrue);
          GF_Setup(f,1);
          dw_Uniform4fv(s_gfPosLoc,4,&tess.xyz[0][0]);
-@@ -329,8 +377,8 @@ void RB_GPUFlareUpload(unsigned int attribBits)
+@@ -329,8 +373,8 @@ void RB_GPUFlareUpload(unsigned int attribBits)
              dw_BindBuffer(GL_COPY_READ_BUFFER,s_gfOut[2]);
              dw_CopyBufferSubData(GL_COPY_READ_BUFFER,GL_COPY_WRITE_BUFFER,0,tess.vao->attribs[ATTR_INDEX_COLOR].offset,32);
          }
@@ -582,39 +578,45 @@ index 03cfabe..9a84bd9 100644
      if(ok) { DwPerfFlareEvent(DW_FLARE_GPU_DRAW,1); return; }
      GF_Fail("vertex stream dispatch");
 diff --git a/SP/code/rend2/tr_gpu_flare_batch.inc b/SP/code/rend2/tr_gpu_flare_batch.inc
-index c5e9d8a..dc3b047 100644
+index c5e9d8a..76659b8 100644
 --- a/SP/code/rend2/tr_gpu_flare_batch.inc
 +++ b/SP/code/rend2/tr_gpu_flare_batch.inc
-@@ -5,6 +5,10 @@ static GLuint s_batchMeta, s_batchMetaTex, s_batchPos, s_batchColor;
+@@ -5,6 +5,13 @@ static GLuint s_batchMeta, s_batchMetaTex, s_batchPos, s_batchColor;
  static GLint s_batchUniforms[6];
  static int s_batchIndex, s_batchMode=-1;
  static qboolean s_batchActive, s_batchFailed;
 +static qboolean s_batchDeferErrors;
-+typedef enum { GF_BATCH_STRICT, GF_BATCH_AFTER_SWAP, GF_BATCH_AFTER_FENCE } gfBatchCheck_t;
++typedef enum { GF_BATCH_STRICT, GF_BATCH_AFTER_SWAP, GF_BATCH_AFTER_TIMESTAMP } gfBatchCheck_t;
 +static gfBatchCheck_t s_batchPendingCheck;
-+static GLsync s_batchFence;
++#define GF_MARKER_SLOTS 8
++static GLuint s_batchMarkers[GF_MARKER_SLOTS];
++static qboolean s_batchMarkerBusy[GF_MARKER_SLOTS], s_batchMarkerUnsupported;
++static int s_batchNextMarker, s_batchLatestMarker = -1;
  static const char *const s_batchNames[]={"uState","uMeta","uDepth","uProjection","uTime","uFade"};
  static const GLchar *s_batchShader =
  #include "tr_gpu_flare_batch_shader.inc"
-@@ -18,8 +22,17 @@ static void GF_BatchError(const char *reason)
+@@ -18,8 +25,20 @@ static void GF_BatchError(const char *reason)
      s_batchFailed=qtrue;
      s_batchActive=qfalse;
  }
-+void RB_GPUFlareInvalidateFence(void)
++void RB_GPUFlareInvalidateMarker(void)
 +{
-+    if (!s_batchFence)
-+        return;
-+    dw_DeleteSync(s_batchFence);
-+    s_batchFence = NULL;
++    s_batchLatestMarker = -1;
 +}
 +
  static void GF_BatchShutdown(void)
  {
-+    RB_GPUFlareInvalidateFence();
++    RB_GPUFlareInvalidateMarker();
++    if (s_batchMarkers[0])
++        qglDeleteQueries(GF_MARKER_SLOTS, s_batchMarkers);
++    memset(s_batchMarkers, 0, sizeof(s_batchMarkers));
++    memset(s_batchMarkerBusy, 0, sizeof(s_batchMarkerBusy));
++    s_batchNextMarker = 0;
++    s_batchMarkerUnsupported = qfalse;
      if(s_batchProgram && dw_DeleteProgram) dw_DeleteProgram(s_batchProgram);
      if(dw_DeleteTextures) {
          dw_DeleteTextures(2,s_batchStateTex);
-@@ -37,7 +50,84 @@ static void GF_BatchShutdown(void)
+@@ -37,7 +56,110 @@ static void GF_BatchShutdown(void)
      s_batchIndex=0;
      s_batchMode=-1;
      s_batchActive=s_batchFailed=qfalse;
@@ -631,58 +633,84 @@ index c5e9d8a..dc3b047 100644
 +    DwPerfEnd(perf);
 +    if (!ok)
 +        GF_BatchError("frame GL error check");
- }
-+
-+static void GF_BatchFenceFailure(void)
-+{
-+    s_batchPendingCheck = GF_BATCH_STRICT;
-+    DwPerfCount(DW_PERF_FLARE_FENCE_FAILURE);
-+    GF_BatchError("flare fence failed");
 +}
 +
-+void RB_GPUFlareFenceFrame(void)
++static qboolean GF_BatchMarkerInit(void)
 +{
-+    dwPerfScope_t perf;
-+    if (s_batchPendingCheck != GF_BATCH_AFTER_FENCE)
-+        return;
-+    // Mark the tail of the current frame, including work queued since any old fence.
-+    RB_GPUFlareInvalidateFence();
-+    perf = DwPerfBegin(DW_PERF_FLARE_FENCE_MARK, qfalse);
-+    s_batchFence = dw_FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-+    DwPerfEnd(perf);
-+    if (!s_batchFence)
-+        GF_BatchFenceFailure();
-+}
-+
-+void RB_GPUFlarePollFence(void)
-+{
-+    dwPerfScope_t perf;
-+    GLenum status;
-+    if (!s_batchFence)
-+        return;
-+    perf = DwPerfBegin(DW_PERF_FLARE_FENCE_POLL, qfalse);
-+    status = dw_ClientWaitSync(s_batchFence, 0, 0);
-+    DwPerfEnd(perf);
-+    if (status == GL_TIMEOUT_EXPIRED) {
-+        DwPerfCount(DW_PERF_FLARE_FENCE_PENDING);
-+        return;
++    GLint bits = 0;
++    int slot;
++    if (s_batchMarkerUnsupported)
++        return qfalse;
++    if (s_batchMarkers[0])
++        return qtrue;
++    if (dw_QueryCounter && qglGenQueries && qglDeleteQueries && qglGetQueryiv &&
++        qglGetQueryObjectiv && (QGL_VERSION_ATLEAST(3, 3) || SDL_GL_ExtensionSupported("GL_ARB_timer_query")))
++        qglGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits);
++    if (!bits) {
++        s_batchMarkerUnsupported = qtrue;
++        return qfalse;
 +    }
-+    RB_GPUFlareInvalidateFence();
-+    if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) {
-+        DwPerfCount(DW_PERF_FLARE_FENCE_READY);
-+        GF_BatchCheckCompletedFrame();
++    qglGenQueries(GF_MARKER_SLOTS, s_batchMarkers);
++    for (slot = 0; slot < GF_MARKER_SLOTS; ++slot) {
++        if (s_batchMarkers[slot])
++            continue;
++        qglDeleteQueries(GF_MARKER_SLOTS, s_batchMarkers);
++        memset(s_batchMarkers, 0, sizeof(s_batchMarkers));
++        s_batchMarkerUnsupported = qtrue;
++        return qfalse;
++    }
++    return qtrue;
++}
++
++void RB_GPUFlareMarkFrame(void)
++{
++    int slot;
++    GLint available = GL_TRUE;
++    dwPerfScope_t perf;
++    if (s_batchPendingCheck != GF_BATCH_AFTER_TIMESTAMP)
++        return;
++    // A marker from an older frame cannot cover commands since submitted.
++    RB_GPUFlareInvalidateMarker();
++    slot = s_batchNextMarker;
++    perf = DwPerfBegin(DW_PERF_FLARE_TIMESTAMP_MARK, qfalse);
++    if (s_batchMarkerBusy[slot])
++        qglGetQueryObjectiv(s_batchMarkers[slot], GL_QUERY_RESULT_AVAILABLE, &available);
++    if (available) {
++        dw_QueryCounter(s_batchMarkers[slot], GL_TIMESTAMP);
++        s_batchMarkerBusy[slot] = qtrue;
++        s_batchLatestMarker = slot;
++        s_batchNextMarker = (slot + 1) % GF_MARKER_SLOTS;
 +    } else {
-+        GF_BatchFenceFailure();
++        DwPerfCount(DW_PERF_FLARE_TIMESTAMP_SKIPPED);
 +    }
++    DwPerfEnd(perf);
++}
++
++void RB_GPUFlarePollMarker(void)
++{
++    int slot = s_batchLatestMarker;
++    GLint available = GL_FALSE;
++    dwPerfScope_t perf;
++    if (slot < 0)
++        return;
++    RB_GPUFlareInvalidateMarker();
++    perf = DwPerfBegin(DW_PERF_FLARE_TIMESTAMP_POLL, qfalse);
++    qglGetQueryObjectiv(s_batchMarkers[slot], GL_QUERY_RESULT_AVAILABLE, &available);
++    DwPerfEnd(perf);
++    if (!available) {
++        DwPerfCount(DW_PERF_FLARE_TIMESTAMP_PENDING);
++        return;
++    }
++    s_batchMarkerBusy[slot] = qfalse;
++    DwPerfCount(DW_PERF_FLARE_TIMESTAMP_READY);
++    GF_BatchCheckCompletedFrame();
 +}
 +
 +void RB_GPUFlareCheckFrame(void)
 +{
 +    if (s_batchPendingCheck == GF_BATCH_AFTER_SWAP)
 +        GF_BatchCheckCompletedFrame();
-+    else
-+        RB_GPUFlarePollFence();
-+}
+ }
 +
 +static gfBatchCheck_t GF_BatchCheckMode(void)
 +{
@@ -690,16 +718,16 @@ index c5e9d8a..dc3b047 100644
 +        return GF_BATCH_STRICT;
 +    if (s_gpuFlareFrameErrors->integer == 1)
 +        return GF_BATCH_AFTER_SWAP;
-+    if (s_gpuFlareFrameErrors->integer == 2 && dw_FenceSync &&
-+        dw_ClientWaitSync && dw_DeleteSync && Q_stricmp(r_drawBuffer->string, "GL_FRONT"))
-+        return GF_BATCH_AFTER_FENCE;
++    if (s_gpuFlareFrameErrors->integer == 3 && Q_stricmp(r_drawBuffer->string, "GL_FRONT") &&
++        GF_BatchMarkerInit())
++        return GF_BATCH_AFTER_TIMESTAMP;
 +    return GF_BATCH_STRICT;
 +}
 +
  static void GF_BatchMode(int mode)
  {
      flare_t *f;
-@@ -52,6 +142,10 @@ static void GF_BatchMode(int mode)
+@@ -52,6 +174,10 @@ static void GF_BatchMode(int mode)
              f->fadeTime=backEnd.refdef.time-2000;
          }
      }
@@ -710,7 +738,7 @@ index c5e9d8a..dc3b047 100644
      s_batchMode=mode;
  }
  static void GF_BatchRestore(const gfGLState_t *g, GLint tex2)
-@@ -70,7 +164,7 @@ static qboolean GF_BatchInit(void)
+@@ -70,7 +196,7 @@ static qboolean GF_BatchInit(void)
      float zero[MAX_FLARES*16]={0};
      if(s_batchFailed) return qfalse;
      if(s_batchProgram) return qtrue;
@@ -719,7 +747,7 @@ index c5e9d8a..dc3b047 100644
      dw_GetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS,&units);
      if(units<3) { GF_Restore(&g); GF_BatchError("vertex texture units"); return qfalse; }
      dw_ActiveTexture(GL_TEXTURE2); dw_GetIntegerv(GL_TEXTURE_BINDING_BUFFER,&tex2);
-@@ -109,9 +203,9 @@ static qboolean GF_BatchInit(void)
+@@ -109,9 +235,9 @@ static qboolean GF_BatchInit(void)
      dw_BufferData(GL_COPY_WRITE_BUFFER,MAX_FLARES*64,NULL,GL_DYNAMIC_COPY);
      dw_BindBuffer(GL_COPY_WRITE_BUFFER,s_batchColor);
      dw_BufferData(GL_COPY_WRITE_BUFFER,MAX_FLARES*32,NULL,GL_DYNAMIC_COPY);
@@ -731,7 +759,7 @@ index c5e9d8a..dc3b047 100644
      DwPerfFlareEvent(DW_FLARE_INIT,1);
      return qtrue;
  fail:
-@@ -134,9 +228,11 @@ static qboolean GF_BatchPrepare(void)
+@@ -134,9 +260,11 @@ static qboolean GF_BatchPrepare(void)
      flare_t *f;
      gfGLState_t g;
      dwPerfScope_t scope;
@@ -744,7 +772,7 @@ index c5e9d8a..dc3b047 100644
      memcpy(savedXYZ,tess.xyz[0],sizeof(savedXYZ));
      for(i=0;i<4;i++) { z[i]=tess.xyz[i][2]; ww[i]=tess.xyz[i][3]; }
      for(f=r_activeFlares;f;f=f->next) {
-@@ -178,8 +274,17 @@ static qboolean GF_BatchPrepare(void)
+@@ -178,8 +306,17 @@ static qboolean GF_BatchPrepare(void)
      }
      tess.numVertexes=savedNum; tess.fogNum=savedFog;
      memcpy(tess.xyz[0],savedXYZ,sizeof(savedXYZ));
@@ -763,7 +791,7 @@ index c5e9d8a..dc3b047 100644
      scope=DwPerfBegin(DW_PERF_GPU_FLARE_TEST,qtrue);
      dw_ActiveTexture(GL_TEXTURE2); dw_GetIntegerv(GL_TEXTURE_BINDING_BUFFER,&tex2);
      next=1-s_batchIndex;
-@@ -205,13 +310,16 @@ static qboolean GF_BatchPrepare(void)
+@@ -205,13 +342,16 @@ static qboolean GF_BatchPrepare(void)
      dw_BindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER,2,s_batchColor);
      dw_Enable(GL_RASTERIZER_DISCARD);
      GF_Dispatch(MAX_FLARES*4);
@@ -782,7 +810,7 @@ index c5e9d8a..dc3b047 100644
      DwPerfFlareEvent(DW_FLARE_BATCH_DISPATCH,1);
      DwPerfFlareEvent(DW_FLARE_BATCH_VERTICES,MAX_FLARES*4);
      DwPerfFlareEvent(DW_FLARE_GPU_TEST,count);
-@@ -223,7 +331,7 @@ static qboolean GF_BatchUpload(flare_t *f,unsigned int attribBits)
+@@ -223,7 +363,7 @@ static qboolean GF_BatchUpload(flare_t *f,unsigned int attribBits)
      int slot=(int)(f-r_flareStructs);
      qboolean ok;
      dwPerfScope_t scope;
@@ -791,7 +819,7 @@ index c5e9d8a..dc3b047 100644
      scope=DwPerfBegin(DW_PERF_GPU_FLARE_DRAW,qtrue);
      dw_GetIntegerv(GL_COPY_READ_BUFFER_BINDING,&rd);
      dw_GetIntegerv(GL_COPY_WRITE_BUFFER_BINDING,&wr);
-@@ -236,7 +344,7 @@ static qboolean GF_BatchUpload(flare_t *f,unsigned int attribBits)
+@@ -236,7 +376,7 @@ static qboolean GF_BatchUpload(flare_t *f,unsigned int attribBits)
      }
      dw_BindBuffer(GL_COPY_READ_BUFFER,rd);
      dw_BindBuffer(GL_COPY_WRITE_BUFFER,wr);
@@ -821,7 +849,7 @@ index 2a26216..440a140 100644
  	r_volumetricSun = ri.Cvar_Get( "r_volumetricSun", "1", CVAR_ARCHIVE | CVAR_LATCH );
  	r_volumetricSunStrength = ri.Cvar_Get( "r_volumetricSunStrength", "0.72", CVAR_ARCHIVE );
 diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
-index c69cf47..e42a0ee 100644
+index c69cf47..e6109bf 100644
 --- a/SP/code/rend2/tr_local.h
 +++ b/SP/code/rend2/tr_local.h
 @@ -44,6 +44,7 @@ QGL_1_3_PROCS;
@@ -847,9 +875,9 @@ index c69cf47..e42a0ee 100644
 +qboolean RB_GPUFlareDrawing(void);
  void RB_GPUFlareUpload(unsigned int attribBits);
 +void RB_GPUFlareCheckFrame(void);
-+void RB_GPUFlareFenceFrame(void);
-+void RB_GPUFlarePollFence(void);
-+void RB_GPUFlareInvalidateFence(void);
++void RB_GPUFlareMarkFrame(void);
++void RB_GPUFlarePollMarker(void);
++void RB_GPUFlareInvalidateMarker(void);
  
  void RB_AddFlare( void *surface, int fogNum, vec3_t point, vec3_t color, float scale, vec3_t normal, int id, int flags ); // TTimo updated prototype
  void RB_AddDlightFlares( void );
@@ -863,12 +891,12 @@ index c69cf47..e42a0ee 100644
 +    DW_PERF_FLARE_COLLECT, DW_PERF_FLARE_SETUP, DW_PERF_FLARE_VISIBILITY_LOOP,
 +    DW_PERF_FLARE_METADATA, DW_PERF_FLARE_GL_ERROR_QUERY, DW_PERF_FLARE_GL_STATE_READS,
 +    DW_PERF_FLARE_SURFACE, DW_PERF_FLARE_TESS_UPLOAD, DW_PERF_FLARE_TESS_ORPHAN,
-+    DW_PERF_FLARE_GL_END_CHECK, DW_PERF_FLARE_FENCE_MARK, DW_PERF_FLARE_FENCE_POLL,
++    DW_PERF_FLARE_GL_END_CHECK, DW_PERF_FLARE_TIMESTAMP_MARK, DW_PERF_FLARE_TIMESTAMP_POLL,
      DW_PERF_COUNT, DW_PERF_DROP, DW_PERF_LOCAL_PASS, DW_PERF_FIRE_PASS,
 -    DW_PERF_CACHE_HIT, DW_PERF_CACHE_LATE_HIT, DW_PERF_CACHE_CAPTURE, DW_PERF_COUNTERS
 +    DW_PERF_CACHE_HIT, DW_PERF_CACHE_LATE_HIT, DW_PERF_CACHE_CAPTURE,
 +    DW_PERF_SUN_QUERY_PENDING, DW_PERF_FLARE_DEFERRED_BATCH, DW_PERF_FLARE_STRICT_RECHECK,
-+    DW_PERF_FLARE_FENCE_PENDING, DW_PERF_FLARE_FENCE_READY, DW_PERF_FLARE_FENCE_FAILURE,
++    DW_PERF_FLARE_TIMESTAMP_PENDING, DW_PERF_FLARE_TIMESTAMP_READY, DW_PERF_FLARE_TIMESTAMP_SKIPPED,
 +    DW_PERF_COUNTERS
  } dwPerfStage_t;
  
