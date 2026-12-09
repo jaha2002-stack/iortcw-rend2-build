@@ -25,7 +25,7 @@ CHANGED = {f'SP/code/rend2/{name}' for name in (
     'tr_image.c', 'tr_local.h', 'tr_main.c', 'tr_postprocess.c', 'tr_scene.c',
     'tr_bsp.c', 'tr_iflc.inc', 'tr_elss.inc',
 )}
-ZIP_NAME = 'DarkWolf_Rend2_Fixture_Load_Performance_Test_Win64'
+ZIP_NAME = 'DarkWolf_Rend2_Light_Registry_Performance_Test_Win64'
 
 base_zip = Path('incoming/base.zip')
 assert digest(base_zip.read_bytes()) == BASE_ZIP
@@ -87,7 +87,7 @@ results['PERFORMANCE_TEST_MANIFEST.json'] = (json.dumps({
     'base_source_index_sha256': BASE_INDEX,
     'test_run': int(os.environ['GITHUB_RUN_ID']),
     'test_commit': os.environ['GITHUB_SHA'],
-    'previous_test_run': 48241520841,
+    'previous_test_run': 48246499464,
     'patch_sha256': digest((DOCS / 'renderer.patch').read_bytes()),
     'source_paths_changed': sorted(CHANGED),
     'replaced_runtime_file': RENDERER,

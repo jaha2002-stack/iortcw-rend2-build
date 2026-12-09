@@ -512,10 +512,147 @@ index 3d71f30..4320b4a 100644
  }
  
 diff --git a/SP/code/rend2/tr_scene.c b/SP/code/rend2/tr_scene.c
-index 6bc52ae..1b526cd 100644
+index 6bc52ae..fede223 100644
 --- a/SP/code/rend2/tr_scene.c
 +++ b/SP/code/rend2/tr_scene.c
-@@ -6924,9 +6924,17 @@ void RE_RenderScene( const refdef_t *fd ) {
+@@ -1881,6 +1881,11 @@ typedef struct staticPromoteExact8EntityMeta_s
+ 	int spawnflags;
+ } staticPromoteExact8EntityMeta_t;
+ 
++typedef struct {
++	char *starts[MAX_MAP_ENTITIES];
++	int count;
++} staticPromoteEntityIndex_t;
++
+ static qboolean R_StaticPromoteExact8SurfaceBounds(const msurface_t *surface, vec3_t mins, vec3_t maxs)
+ {
+ 	const srfBspSurface_t *bsp;
+@@ -1933,7 +1938,8 @@ static float R_StaticPromoteExact8PointBoundsDistance(const vec3_t point, const
+ 	return VectorLength(delta);
+ }
+ 
+-static qboolean R_StaticPromoteExact8ReadEntityMeta(int wantedOrdinal, staticPromoteExact8EntityMeta_t *out)
++static qboolean R_StaticPromoteExact8ReadEntityMeta(const staticPromoteEntityIndex_t *index,
++	int wantedOrdinal, staticPromoteExact8EntityMeta_t *out)
+ {
+ 	char *parse;
+ 	char *token;
+@@ -1945,6 +1951,11 @@ static qboolean R_StaticPromoteExact8ReadEntityMeta(int wantedOrdinal, staticPro
+ 	if (!tr.world || !tr.world->entityString || wantedOrdinal < 0)
+ 		return qfalse;
+ 	parse = tr.world->entityString;
++	if (wantedOrdinal < index->count)
++	{
++		parse = index->starts[wantedOrdinal];
++		entityOrdinal = wantedOrdinal - 1;
++	}
+ 	for (;;)
+ 	{
+ 		token = COM_ParseExt(&parse, qtrue);
+@@ -2270,7 +2281,7 @@ static void R_StaticPromoteExact8MarkAccepted(staticPromotePersistentLight_t *li
+ 		light->physicalAssociationScore = score;
+ }
+ 
+-static int R_StaticPromoteExact8AcceptAuthored(void)
++static int R_StaticPromoteExact8AcceptAuthored(const staticPromoteEntityIndex_t *index)
+ {
+ 	int accepted = 0;
+ 	int originalCount = s_staticPromotePersistentCount;
+@@ -2293,7 +2304,7 @@ static int R_StaticPromoteExact8AcceptAuthored(void)
+ 		if (R_StaticPromoteExact8MarkerNear(light->candidate.origin, PLR_V01_MARKER_DLIGHT,
+ 			PLR_EXACT8_NATIVE_GUARD_DIST, &nativeOrdinal))
+ 			continue;
+-		if (!R_StaticPromoteExact8ReadEntityMeta(light->candidate.entityOrdinal, &meta) ||
++		if (!R_StaticPromoteExact8ReadEntityMeta(index, light->candidate.entityOrdinal, &meta) ||
+ 			!meta.found || Q_stricmp(meta.classname, "light"))
+ 			continue;
+ 
+@@ -2494,8 +2505,8 @@ static int R_StaticPromoteExact8AcceptAuthored(void)
+ 	return accepted;
+ }
+ 
+-static int R_StaticPromoteExact8AppendDerivedType(const char *shaderName, float juniorMaxDistance,
+-	int originalPersistentCount, int firstDerived)
++static int R_StaticPromoteExact8AppendDerivedType(const staticPromoteEntityIndex_t *index,
++	const char *shaderName, float juniorMaxDistance, int originalPersistentCount, int firstDerived)
+ {
+ 	int appended = 0;
+ 	int i;
+@@ -2521,7 +2532,7 @@ static int R_StaticPromoteExact8AppendDerivedType(const char *shaderName, float
+ 		junior = R_StaticPromoteExact8NearestJuniorToBounds(mins, maxs, juniorMaxDistance, &juniorDistance);
+ 		if (!junior)
+ 			continue;
+-		if (!R_StaticPromoteExact8ReadEntityMeta(junior->entityOrdinal, &juniorMeta) ||
++		if (!R_StaticPromoteExact8ReadEntityMeta(index, junior->entityOrdinal, &juniorMeta) ||
+ 			Q_stricmp(juniorMeta.classname, "lightJunior") || !juniorMeta.haveOrigin ||
+ 			juniorMeta.style || juniorMeta.spawnflags || juniorMeta.target[0] || juniorMeta.targetname[0] ||
+ 			juniorMeta.intensity <= 0.0f)
+@@ -2559,7 +2570,7 @@ static int R_StaticPromoteExact8AppendDerivedType(const char *shaderName, float
+ 	return appended;
+ }
+ 
+-static void R_StaticPromoteExact8PhysicalFixtureExtension(void)
++static void R_StaticPromoteExact8PhysicalFixtureExtension(const staticPromoteEntityIndex_t *index)
+ {
+ 	int originalPersistentCount;
+ 	int firstDerived;
+@@ -2570,14 +2581,14 @@ static void R_StaticPromoteExact8PhysicalFixtureExtension(void)
+ 	if (!R_StaticPromotePLREnabled() || !tr.world || !tr.world->surfaces)
+ 		return;
+ 	originalPersistentCount = s_staticPromotePersistentCount;
+-	authoredAccepted = R_StaticPromoteExact8AcceptAuthored();
++	authoredAccepted = R_StaticPromoteExact8AcceptAuthored(index);
+ 	firstDerived = s_staticPromotePersistentCount;
+ 	// 1) exact light_c02_10000: every approved candidate must have authored lightJunior evidence <=128.
+-	c02Derived = R_StaticPromoteExact8AppendDerivedType(PLR_EXACT8_SHADER_C02_10000, 128.0f,
++	c02Derived = R_StaticPromoteExact8AppendDerivedType(index, PLR_EXACT8_SHADER_C02_10000, 128.0f,
+ 		originalPersistentCount, firstDerived);
+ 	// 2) exact light_xlight_2500: deliberately stricter than the old generic PLR v0.2 fallback.
+ 	// Ambiguous surfaces without lightJunior evidence <=256 fail open and remain unchanged.
+-	xlight2500Derived = R_StaticPromoteExact8AppendDerivedType(PLR_EXACT8_SHADER_XLIGHT_2500, 256.0f,
++	xlight2500Derived = R_StaticPromoteExact8AppendDerivedType(index, PLR_EXACT8_SHADER_XLIGHT_2500, 256.0f,
+ 		originalPersistentCount, firstDerived);
+ 
+ 	ri.Printf(PRINT_DEVELOPER,
+@@ -2834,6 +2845,7 @@ static void R_StaticPromoteBuildInfluenceMetadata(staticPromotePersistentLight_t
+ 
+ static qboolean R_StaticPromoteBuildPersistentRegistry(void)
+ {
++	staticPromoteEntityIndex_t entityIndex;
+ 	char *p;
+ 	char key[MAX_TOKEN_CHARS];
+ 	char value[MAX_TOKEN_CHARS];
+@@ -2879,9 +2891,11 @@ static qboolean R_StaticPromoteBuildPersistentRegistry(void)
+ 	s_staticPromoteWideMapName[0] = '\0';
+ 
+ 	p = tr.world->entityString;
++	entityIndex.count = 0;
+ 	entityOrdinal = -1;
+ 	while (p && *p)
+ 	{
++		char *start = p;
+ 		char *token = COM_ParseExt(&p, qtrue);
+ 		if (!token || !token[0])
+ 			break;
+@@ -2889,6 +2903,8 @@ static qboolean R_StaticPromoteBuildPersistentRegistry(void)
+ 			continue;
+ 
+ 		entityOrdinal++;
++		if (entityIndex.count < ARRAY_LEN(entityIndex.starts))
++			entityIndex.starts[entityIndex.count++] = start;
+ 		classname[0] = '\0';
+ 		targetname[0] = '\0';
+ 		target[0] = '\0';
+@@ -3035,7 +3051,7 @@ static qboolean R_StaticPromoteBuildPersistentRegistry(void)
+ 	// DARKWOLF_PHYSICAL_LIGHT_RECOGNITION_V0_1: association is map-load metadata;
+ 	// it does not alter influence leaves, PVS, hold time, DLight gain/radius, or volumetric eligibility.
+ 	R_StaticPromotePLRBuildAssociations();
+-	R_StaticPromoteExact8PhysicalFixtureExtension();
++	R_StaticPromoteExact8PhysicalFixtureExtension(&entityIndex);
+ 
+ 	{
+ 		int i;
+@@ -6924,9 +6940,17 @@ void RE_RenderScene( const refdef_t *fd ) {
  	dlightDiagInjectedIndex = R_AddDlightDiagnosticSource(fd);
  	// REND2_STATIC_LIGHT_PROMOTION_POC_V9_0: append at most two selected static BSP lights
  	// before RE_BeginScene snapshots the current scene dlight range.
