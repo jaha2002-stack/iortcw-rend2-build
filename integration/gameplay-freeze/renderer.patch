@@ -386,14 +386,15 @@ index 075f1e8..9ecf94b 100644
  	if ( !draw ) {
  		return;     // none visible
 diff --git a/SP/code/rend2/tr_gpu_flare.inc b/SP/code/rend2/tr_gpu_flare.inc
-index 03cfabe..03753f9 100644
+index 03cfabe..20a0f61 100644
 --- a/SP/code/rend2/tr_gpu_flare.inc
 +++ b/SP/code/rend2/tr_gpu_flare.inc
-@@ -47,8 +47,12 @@ DW_GL(void, Uniform4fv, (GLint, GLsizei, const GLfloat *));
+@@ -47,8 +47,13 @@ DW_GL(void, Uniform4fv, (GLint, GLsizei, const GLfloat *));
  DW_GL(void, BeginTransformFeedback, (GLenum));
  DW_GL(void, EndTransformFeedback, (void));
  DW_GL(void, DrawArrays, (GLenum, GLint, GLsizei));
 +DW_GL(void, QueryCounter, (GLuint, GLenum));
++DW_GL(void, GetQueryiv, (GLenum, GLenum, GLint *));
  #undef DW_GL
 -static cvar_t *s_gpuFlareMode;
 +static cvar_t *s_gpuFlareMode, *s_gpuFlareFrameErrors;
@@ -403,11 +404,12 @@ index 03cfabe..03753f9 100644
  static GLuint s_gfProgram, s_gfVao, s_gfState, s_gfTexture, s_gfOut[3];
  static GLint s_gfUniform[13];
  static qboolean s_gfFailed, s_gfPressure, s_gfReportedFallback;
-@@ -91,23 +95,51 @@ static qboolean GF_Load(void)
+@@ -91,23 +96,52 @@ static qboolean GF_Load(void)
      LOAD(GetUniformLocation); LOAD(Uniform1i); LOAD(Uniform1f); LOAD(Uniform2i); LOAD(Uniform3fv); LOAD(Uniform4fv);
      LOAD(BeginTransformFeedback); LOAD(EndTransformFeedback); LOAD(DrawArrays);
  #undef LOAD
 +    dw_QueryCounter = (dw_QueryCounter_t)SDL_GL_GetProcAddress("glQueryCounter");
++    dw_GetQueryiv = (dw_GetQueryiv_t)SDL_GL_GetProcAddress("glGetQueryiv");
      return qtrue;
  }
 -static qboolean GF_Errors(qboolean prior)
@@ -465,7 +467,7 @@ index 03cfabe..03753f9 100644
  static void GF_Restore(const gfGLState_t *g)
  {
      int i;
-@@ -123,10 +155,12 @@ static void GF_Restore(const gfGLState_t *g)
+@@ -123,10 +157,12 @@ static void GF_Restore(const gfGLState_t *g)
      dw_UseProgram(g->program);
      if(!g->discard) dw_Disable(GL_RASTERIZER_DISCARD);
  }
@@ -480,7 +482,7 @@ index 03cfabe..03753f9 100644
      dw_GetIntegerv(GL_CURRENT_PROGRAM,&g->program);
      dw_GetIntegerv(GL_VERTEX_ARRAY_BINDING,&g->vao);
      dw_GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&g->drawFbo);
-@@ -136,12 +170,15 @@ static qboolean GF_Save(gfGLState_t *g)
+@@ -136,12 +172,15 @@ static qboolean GF_Save(gfGLState_t *g)
      dw_GetIntegerv(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING,&g->tf);
      g->discard=dw_IsEnabled(GL_RASTERIZER_DISCARD);
      for(i=0;i<3;i++) dw_GetIntegeri_v(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING,i,&g->tfIndex[i]);
@@ -498,7 +500,7 @@ index 03cfabe..03753f9 100644
  }
  static void GF_BatchShutdown(void);
  void R_ShutdownGPUFlares(void)
-@@ -158,6 +195,8 @@ void R_ShutdownGPUFlares(void)
+@@ -158,6 +197,8 @@ void R_ShutdownGPUFlares(void)
      memset(s_gfOut,0,sizeof(s_gfOut));
      s_gfFailed=s_gfPressure=s_gfReportedFallback=qfalse;
      s_gfDraw=NULL;
@@ -507,7 +509,7 @@ index 03cfabe..03753f9 100644
  }
  static qboolean GF_Init(void)
  {
-@@ -168,7 +207,7 @@ static qboolean GF_Init(void)
+@@ -168,7 +209,7 @@ static qboolean GF_Init(void)
      if(s_gfFailed) return qfalse;
      if(s_gfProgram) return qtrue;
      if(!GF_Load()) return qfalse;
@@ -516,7 +518,7 @@ index 03cfabe..03753f9 100644
      sh=dw_CreateShader(GL_VERTEX_SHADER);
      dw_ShaderSource(sh,1,&s_gfSource,NULL); dw_CompileShader(sh);
      dw_GetShaderiv(sh,GL_COMPILE_STATUS,&ok);
-@@ -195,9 +234,9 @@ static qboolean GF_Init(void)
+@@ -195,9 +236,9 @@ static qboolean GF_Init(void)
      }
      dw_ActiveTexture(GL_TEXTURE1); dw_BindTexture(GL_TEXTURE_BUFFER,s_gfTexture);
      dw_TexBuffer(GL_TEXTURE_BUFFER,GL_RGBA32F,s_gfState);
@@ -528,7 +530,7 @@ index 03cfabe..03753f9 100644
      DwPerfFlareEvent(DW_FLARE_INIT,1);
      ri.Printf(PRINT_ALL,"PERF-02B GPU Flare: GL 3.2 transform feedback ready\n");
      return qtrue;
-@@ -240,13 +279,13 @@ static qboolean GF_Test(flare_t *f)
+@@ -240,13 +281,13 @@ static qboolean GF_Test(flare_t *f)
  {
      gfGLState_t g; qboolean ok;
      dwPerfScope_t scope;
@@ -545,7 +547,7 @@ index 03cfabe..03753f9 100644
      if(!ok) { GF_Fail("visibility dispatch"); return qfalse; }
      f->gpuHistory=qtrue; f->gpuReset=qfalse;
      f->drawIntensity=1.0f; /* actual fade is in the GPU buffer */
-@@ -298,6 +337,11 @@ fallback:
+@@ -298,6 +339,11 @@ fallback:
      if(!s_gfReportedFallback) { ri.Printf(PRINT_ALL,"PERF-02B: unsupported view/state; legacy fallback\n"); s_gfReportedFallback=qtrue; }
      return qfalse;
  }
@@ -557,7 +559,7 @@ index 03cfabe..03753f9 100644
  /* Called only immediately after the original tess upload. No changes to any
   * existing material, stage, blending, or vertex shader. */
  void RB_GPUFlareUpload(unsigned int attribBits)
-@@ -314,7 +358,7 @@ void RB_GPUFlareUpload(unsigned int attribBits)
+@@ -314,7 +360,7 @@ void RB_GPUFlareUpload(unsigned int attribBits)
      if(s_gpuFlareMode && s_gpuFlareMode->integer==2) {
          if(GF_BatchUpload(f,attribBits)) return;
          GF_BatchError("batch vertex upload");
@@ -566,7 +568,7 @@ index 03cfabe..03753f9 100644
          scope=DwPerfBegin(DW_PERF_GPU_FLARE_DRAW,qtrue);
          GF_Setup(f,1);
          dw_Uniform4fv(s_gfPosLoc,4,&tess.xyz[0][0]);
-@@ -329,8 +373,8 @@ void RB_GPUFlareUpload(unsigned int attribBits)
+@@ -329,8 +375,8 @@ void RB_GPUFlareUpload(unsigned int attribBits)
              dw_BindBuffer(GL_COPY_READ_BUFFER,s_gfOut[2]);
              dw_CopyBufferSubData(GL_COPY_READ_BUFFER,GL_COPY_WRITE_BUFFER,0,tess.vao->attribs[ATTR_INDEX_COLOR].offset,32);
          }
@@ -578,7 +580,7 @@ index 03cfabe..03753f9 100644
      if(ok) { DwPerfFlareEvent(DW_FLARE_GPU_DRAW,1); return; }
      GF_Fail("vertex stream dispatch");
 diff --git a/SP/code/rend2/tr_gpu_flare_batch.inc b/SP/code/rend2/tr_gpu_flare_batch.inc
-index c5e9d8a..76659b8 100644
+index c5e9d8a..9c2f769 100644
 --- a/SP/code/rend2/tr_gpu_flare_batch.inc
 +++ b/SP/code/rend2/tr_gpu_flare_batch.inc
 @@ -5,6 +5,13 @@ static GLuint s_batchMeta, s_batchMetaTex, s_batchPos, s_batchColor;
@@ -643,9 +645,9 @@ index c5e9d8a..76659b8 100644
 +        return qfalse;
 +    if (s_batchMarkers[0])
 +        return qtrue;
-+    if (dw_QueryCounter && qglGenQueries && qglDeleteQueries && qglGetQueryiv &&
++    if (dw_QueryCounter && qglGenQueries && qglDeleteQueries && dw_GetQueryiv &&
 +        qglGetQueryObjectiv && (QGL_VERSION_ATLEAST(3, 3) || SDL_GL_ExtensionSupported("GL_ARB_timer_query")))
-+        qglGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits);
++        dw_GetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits);
 +    if (!bits) {
 +        s_batchMarkerUnsupported = qtrue;
 +        return qfalse;

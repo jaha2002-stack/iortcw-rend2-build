@@ -83,7 +83,7 @@ static void mark(GLuint query, GLenum target)
 }
 static void (*qglGenQueries)(GLint, GLuint *) = gen;
 static void (*qglDeleteQueries)(GLint, const GLuint *) = destroy;
-static void (*qglGetQueryiv)(GLenum, GLenum, GLint *) = get_bits;
+static void (*dw_GetQueryiv)(GLenum, GLenum, GLint *) = get_bits;
 static void (*qglGetQueryObjectiv)(GLuint, GLenum, GLint *) = get_status;
 static void (*dw_QueryCounter)(GLuint, GLenum) = mark;
 
