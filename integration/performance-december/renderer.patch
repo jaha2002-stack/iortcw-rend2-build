@@ -1,0 +1,323 @@
+diff --git a/SP/code/rend2/tr_backend.c b/SP/code/rend2/tr_backend.c
+index 5e74c48..74d4401 100644
+--- a/SP/code/rend2/tr_backend.c
++++ b/SP/code/rend2/tr_backend.c
+@@ -2246,9 +2246,12 @@ static void DW_RenderGlassView(const drawSurfsCommand_t *cmd) {
+     SetViewportAndScissor(); GL_State(GLS_DEFAULT); qglDepthRange(0,1); qglColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+     qglClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+     RB_RenderDrawSurfList(cmd->drawSurfs,cmd->numDrawSurfs);
+-    if(tr.dwGlassMsaaFbo)
++    if(tr.dwGlassMsaaFbo) {
++        dwPerfScope_t perf = DwPerfBegin(DW_PERF_GLASS_RESOLVE, qtrue);
+         FBO_FastBlit(tr.dwGlassMsaaFbo,NULL,tr.dwGlassFbo[slot],NULL,
+             GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT,GL_NEAREST);
++        DwPerfEnd(perf);
++    }
+     FBO_Bind(previous);qglColorMask(!backEnd.colorMask[0],!backEnd.colorMask[1],!backEnd.colorMask[2],!backEnd.colorMask[3]);
+     tr.dwGlassFrame[slot]=cmd->viewParms.frameCount;tr.dwGlassScene[slot]=cmd->viewParms.frameSceneNum;
+     VectorCopy(cmd->viewParms.portalPlane.normal,tr.dwGlassPlane[slot]);tr.dwGlassPlane[slot][3]=cmd->viewParms.portalPlane.dist-0.25f;
+@@ -11158,6 +11161,9 @@ void RB_ExecuteRenderCommands( const void *data ) {
+             else if ((flags & (VPF_DEPTHSHADOW | VPF_ORTHOGRAPHIC)) ==
+                 (VPF_DEPTHSHADOW | VPF_ORTHOGRAPHIC)) kind = DW_PERF_DRAW_CSM;
+             else if (sceneFlags & RDF_SKYBOXPORTAL) kind = DW_PERF_DRAW_SKY;
++            else if (DW_GlassSlotForFbo(draw->viewParms.targetFbo)>=0) kind = DW_PERF_DRAW_GLASS;
++            else if (tr.dwWaterReflectionFbo && draw->viewParms.targetFbo==tr.dwWaterReflectionFbo)
++                kind = DW_PERF_DRAW_WATER;
+             else if (sceneFlags & RDF_NOWORLDMODEL || draw->viewParms.targetFbo || draw->viewParms.isPortal)
+                 kind = DW_PERF_DRAW_OTHER;
+             else if (dwRenderActive)
+diff --git a/SP/code/rend2/tr_cmds.c b/SP/code/rend2/tr_cmds.c
+index 904fb40..c791789 100644
+--- a/SP/code/rend2/tr_cmds.c
++++ b/SP/code/rend2/tr_cmds.c
+@@ -93,6 +93,7 @@ void R_IssueRenderCommands( qboolean runPerformanceCounters ) {
+ 
+ 	cmdList = &backEndData->commands;
+ 	assert( cmdList );
++	DwPerfCommandBatch(cmdList->used);
+ 	// add an end-of-list command
+ 	*( int * )( cmdList->cmds + cmdList->used ) = RC_END_OF_LIST;
+ 
+diff --git a/SP/code/rend2/tr_dw_perf.inc b/SP/code/rend2/tr_dw_perf.inc
+index a37cd45..8b04283 100644
+--- a/SP/code/rend2/tr_dw_perf.inc
++++ b/SP/code/rend2/tr_dw_perf.inc
+@@ -24,7 +24,9 @@ static const char *const dwPerfNames[] = {
+     "draw_world_shadow", "draw_fire_shadow", "draw_csm", "draw_other", "copy_shadow",
+     "resolve", "ssao_ssgi", "bloom_extract", "sun_vol", "local_vol", "fire_vol",
+     "tonemap", "bloom_final", "sun_rays", "final_fx", "finish_gl", "present", "flare_readback",
+-    "gpu_flare_test", "gpu_flare_draw"
++    "gpu_flare_test", "gpu_flare_draw",
++    "front_glass", "front_water", "draw_glass", "draw_water",
++    "glass_resolve", "water_capture", "sun_query_wait", "point_pool_grow"
+ };
+ 
+ static dwPerfFile_t dwRenderLog, dwGpuLog;
+@@ -52,6 +54,7 @@ static unsigned int dwCounts[DW_PERF_COUNTERS];
+ static float dwCamera[3];
+ static int dwSceneLights, dwSceneEntities, dwSceneSurfaces;
+ static int dwDrawStoragePeak, dwDrawStorageCapacity, dwDrawStorageGrowths;
++static int dwCommandBatchCount, dwCommandBytesPeak;
+ static qboolean dwRenderActive;
+ static unsigned int dwFlareEvents[DW_FLARE_EVENTS];
+ static int dwFlareRequestedMode, dwFlareActualMode;
+@@ -92,6 +95,8 @@ static void DwPerfHeader(dwPerfFile_t *file, const char *prefix)
+         DwPerfWrite(file, "\t%s_ms", dwPerfNames[i]);
+     if (file == &dwRenderLog)
+         DwPerfWrite(file, "\tpresent_interval_ms\tquery_collect_cpu_ms\tworld_cache_hits\tworld_cache_late_hits\tworld_cache_capture_attempts\tflare_mode_requested\tflare_mode_view\tflare_path\tflare_gpu_tests\tflare_gpu_draws\tflare_gpu_fallback_views\tflare_gpu_init\tflare_gpu_errors\tflare_gpu_prior_errors\tflare_gpu_pressure\tflare_batch_dispatches\tflare_batch_vertices\tflare_batch_copies");
++    if (file == &dwRenderLog)
++        DwPerfWrite(file, "\tglass_views\twater_views\tcommand_batches\tcommand_bytes_peak\tpoint_shadow_slots");
+     DwPerfWrite(file, "\n");
+     DwPerfFlush(file);
+ }
+@@ -146,7 +151,11 @@ static void DwRenderSettings(void)
+         "r_volumetricLocalSamples", "r_volumetricLocalLampMaxActive", "r_volumetricFire",
+         "r_volumetricFireMode", "r_volumetricFireMaxActive", "r_dlightMode",
+         "r_dlightShadowMaxLights", "r_dlightShadowMapSize", "r_shadowCascadeZFar",
+-        "r_cubeMapping", "r_parallaxMapping", "r_pbr", "r_drawSunRays", "r_flareGpuVisibility"
++        "r_cubeMapping", "r_parallaxMapping", "r_pbr", "r_drawSunRays", "r_flareGpuVisibility",
++        "r_dwGlassReflection", "r_dwGlassPlanes", "r_dwGlassQuality", "r_dwGlassEntityVisibility",
++        "r_dwWaterMode", "r_dwWaterPlanar", "r_dwWaterPlanarQuality", "r_dwWaterOptics",
++        "r_dwWorldCutoutAA", "r_dwAlphaCutoutEdgeFix", "r_dwMsaaEdgeFix",
++        "r_forceSun", "r_fbo", "r_displayRefresh", "r_fullscreen", "r_dlightWorldContainment"
+     };
+     unsigned int i;
+     DwPerfWrite(&dwRenderLog, "settings\t%u\t%d\t", dwRenderFrame, dwRenderStamp);
+@@ -177,6 +186,7 @@ void DwPerfRenderInit(void)
+         "surface_buffer_growths\tquery_status\tcpu_elapsed_ms");
+     DwPerfWrite(&dwRenderLog, "device\t%d\t%d\t%d\t%s\t%s\t%s\n", ri.Milliseconds(), glConfig.vidWidth,
+         glConfig.vidHeight, glConfig.vendor_string, glConfig.renderer_string, glConfig.version_string);
++    DwPerfPointShadowPool();
+     dwSettingsStamp = -5000;
+     dwLastPresent = 0;
+     {
+@@ -285,6 +295,7 @@ void DwPerfRenderBegin(void)
+     memset(dwCamera, 0, sizeof(dwCamera));
+     dwSceneLights = dwSceneEntities = dwSceneSurfaces = 0;
+     dwDrawStoragePeak = dwDrawStorageCapacity = dwDrawStorageGrowths = 0;
++    dwCommandBatchCount = dwCommandBytesPeak = 0;
+     dwCollectMs = 0;
+     if (!dwQueryCounter)
+         return;
+@@ -336,6 +347,25 @@ void DwPerfDrawStorageGrowth(int previousCapacity, int capacity)
+     DwPerfFlush(&dwRenderLog);
+ }
+ 
++void DwPerfPointShadowPool(void)
++{
++    const image_t *cube = tr.shadowCubemaps[0];
++    if (dwRenderLog.stream && cube) {
++        const unsigned long long bytes =
++            (unsigned long long)tr.numPointShadowImages * cube->width * cube->height * 6 * 4;
++        DwPerfWrite(&dwRenderLog, "point_shadow_pool\t%u\t%d\t%d\t%d\t%llu\n",
++            dwRenderFrame, ri.Milliseconds(), tr.numPointShadowImages, cube->width, bytes);
++    }
++}
++
++void DwPerfCommandBatch(int bytes)
++{
++    if (dwRenderActive && bytes > 0) {
++        ++dwCommandBatchCount;
++        dwCommandBytesPeak = MAX(dwCommandBytesPeak, bytes);
++    }
++}
++
+ void DwPerfRenderEnd(void)
+ {
+     int now, i;
+@@ -365,6 +395,9 @@ void DwPerfRenderEnd(void)
+             (dwCounts[DW_PERF_FLARE_READ] ? "legacy" : "none"));
+     for (i = 0; i < DW_FLARE_EVENTS; ++i)
+         DwPerfWrite(&dwRenderLog, "\t%u", dwFlareEvents[i]);
++    DwPerfWrite(&dwRenderLog, "\t%u\t%u\t%d\t%d\t%d",
++        dwCounts[DW_PERF_DRAW_GLASS], dwCounts[DW_PERF_DRAW_WATER],
++        dwCommandBatchCount, dwCommandBytesPeak, tr.numPointShadowImages);
+     DwPerfWrite(&dwRenderLog, "\n");
+     if (dwGpuCurrent) {
+         dwGpuCurrent->pending = dwGpuCurrent->lastEnd >= 0;
+diff --git a/SP/code/rend2/tr_dw_water.inc b/SP/code/rend2/tr_dw_water.inc
+index 5f30536..18c058d 100644
+--- a/SP/code/rend2/tr_dw_water.inc
++++ b/SP/code/rend2/tr_dw_water.inc
+@@ -112,6 +112,7 @@ static qboolean DW_WaterCaptureScene(void)
+     const char *reject;
+     GLenum colorError=GL_NO_ERROR,depthError=GL_NO_ERROR,restoreError=GL_NO_ERROR,prior=GL_NO_ERROR;
+     int n;
++    dwPerfScope_t perf;
+     if (!r_dwWaterOptics || !r_dwWaterOptics->integer) return qfalse;
+     reject=DW_WaterCaptureReject(backEnd.refdef.rdflags,backEnd.viewParms.flags,
+         backEnd.viewParms.isPortal,backEnd.viewParms.isMirror,
+@@ -139,6 +140,7 @@ static qboolean DW_WaterCaptureScene(void)
+         if (prior==GL_NO_ERROR) prior=e;
+     }
+     if (n==8) { DW_WaterCaptureDiagnostic("preexisting-gl-errors",src); tr.dwWaterCaptureProbe=-1; return qfalse; }
++    perf = DwPerfBegin(DW_PERF_WATER_CAPTURE, qtrue);
+     if (tr.dwWaterCaptureProbe==0) {
+         FBO_FastBlit(src,NULL,tr.dwWaterSceneFbo,NULL,GL_COLOR_BUFFER_BIT,GL_NEAREST);
+         colorError=qglGetError();
+@@ -155,6 +157,7 @@ static qboolean DW_WaterCaptureScene(void)
+     GL_Scissor(backEnd.viewParms.viewportX,backEnd.viewParms.viewportY,
+         backEnd.viewParms.viewportWidth,backEnd.viewParms.viewportHeight);
+     restoreError=qglGetError();
++    DwPerfEnd(perf);
+     tr.dwWaterCaptureValid=(colorError==GL_NO_ERROR && depthError==GL_NO_ERROR && restoreError==GL_NO_ERROR);
+     if (!tr.dwWaterCaptureValid) {
+         ri.Printf(PRINT_WARNING,"DW Water V3A.1 BLIT_FAIL colorOrCombined=0x%x depth=0x%x restore=0x%x prior=0x%x\n",
+diff --git a/SP/code/rend2/tr_image.c b/SP/code/rend2/tr_image.c
+index b4d08b5..596bdaf 100644
+--- a/SP/code/rend2/tr_image.c
++++ b/SP/code/rend2/tr_image.c
+@@ -2897,6 +2897,36 @@ R_CreateBuiltinImages
+ ==================
+ */
+ 
++int R_DlightShadowBudget(int *persistent) {
++	const int requested = r_dlightShadowMaxLights ? r_dlightShadowMaxLights->integer : 0;
++	const int steady = MIN(MAX(requested, 0), MAX_DLIGHT_SHADOWS);
++	if (persistent)
++		*persistent = steady;
++	// The established allocation also reserves up to two transient lights.
++	return MIN(steady + 2, MAX_DLIGHT_SHADOWS);
++}
++
++void R_EnsureDlightShadowImages(int slots) {
++	const int size = r_dlightShadowMapSize ? r_dlightShadowMapSize->integer : PSHADOW_MAP_SIZE;
++	dwPerfScope_t perf;
++
++	if (tr.numPointShadowImages >= slots)
++		return;
++	perf = DwPerfBegin(DW_PERF_POINT_POOL_GROW, qfalse);
++	while (tr.numPointShadowImages < slots) {
++		int slot = tr.numPointShadowImages;
++		image_t *cube = R_CreateImage(va("*shadowcubemap%i", slot), NULL, size, size,
++			IMGTYPE_COLORALPHA, IMGFLAG_NO_COMPRESSION | IMGFLAG_CLAMPTOEDGE | IMGFLAG_CUBEMAP, GL_RGBA8);
++		qglTextureParameterfEXT(cube->texnum, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++		qglTextureParameterfEXT(cube->texnum, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++		qglTextureParameterfEXT(cube->texnum, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
++		tr.shadowCubemaps[slot] = cube;
++		tr.numPointShadowImages++;
++	}
++	DwPerfEnd(perf);
++	DwPerfPointShadowPool();
++}
++
+ // No red-prone atlas texture; procedural grade computes directly in final GLSL.
+ void R_CreateBuiltinImages( void ) {
+ 	int		x,y;
+@@ -2912,15 +2942,11 @@ void R_CreateBuiltinImages( void ) {
+ 	{
+ 		// REND2_DLIGHT_ROBUST_PROBE_FROZEN_RES_V8_6_6: dlight-only cubemap resolution.
+ 		int dlightShadowSize = r_dlightShadowMapSize ? r_dlightShadowMapSize->integer : PSHADOW_MAP_SIZE;
++		const char *pool = getenv("DARKWOLF_PERF_SHADOW_POOL");
+ 		ri.Printf(PRINT_ALL, "REND2_DLIGHT_SHADOW_MAP_SIZE requested=%d effective=%d\n",
+ 			r_dlightShadowMapSize ? r_dlightShadowMapSize->integer : PSHADOW_MAP_SIZE, dlightShadowSize);
+-		for( x = 0; x < MAX_DLIGHT_SHADOWS; x++)
+-		{
+-			tr.shadowCubemaps[x] = R_CreateImage(va("*shadowcubemap%i", x), NULL, dlightShadowSize, dlightShadowSize, IMGTYPE_COLORALPHA, IMGFLAG_NO_COMPRESSION | IMGFLAG_CLAMPTOEDGE | IMGFLAG_CUBEMAP, GL_RGBA8);
+-			qglTextureParameterfEXT(tr.shadowCubemaps[x]->texnum, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+-			qglTextureParameterfEXT(tr.shadowCubemaps[x]->texnum, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+-			qglTextureParameterfEXT(tr.shadowCubemaps[x]->texnum, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+-		}
++		R_EnsureDlightShadowImages(pool && !strcmp(pool, "full") ?
++			MAX_DLIGHT_SHADOWS : R_DlightShadowBudget(NULL));
+ 		for (x = 0; x < DLIGHT_WORLD_CACHE_MAX; ++x)
+ 		{
+ 			image_t *cube = R_CreateImage(va("*dlightWorld%i", x), NULL,
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index eb09a5a..2d73598 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -1860,6 +1860,7 @@ typedef struct {
+ 	image_t					*identityLightImage;	// full of tr.identityLightByte
+ 
+ 	image_t                 *shadowCubemaps[MAX_DLIGHT_SHADOWS];
++	int                      numPointShadowImages;
+ 	image_t                 *dlightWorldCubemaps[DLIGHT_WORLD_CACHE_MAX];
+ 	FBO_t                   *dlightWorldFbo;
+ 	dlightWorldCache_t       dlightWorldCache[DLIGHT_WORLD_CACHE_MAX];
+@@ -2989,6 +2990,8 @@ void	R_InitFogTable( void );
+ float	R_FogFactor( float s, float t );
+ void	R_InitImages( void );
+ void	R_DeleteTextures( void );
++int R_DlightShadowBudget(int *persistent);
++void R_EnsureDlightShadowImages(int slots);
+ int		R_SumOfUsedImages( void );
+ void	R_InitSkins( void );
+ skin_t	*R_GetSkinByHandle( qhandle_t hSkin );
+@@ -3398,6 +3401,8 @@ typedef enum {
+     DW_PERF_TONEMAP, DW_PERF_BLOOM_FINAL, DW_PERF_SUN_RAYS, DW_PERF_FINAL_FX,
+     DW_PERF_FINISH, DW_PERF_PRESENT, DW_PERF_FLARE_READ,
+     DW_PERF_GPU_FLARE_TEST, DW_PERF_GPU_FLARE_DRAW,
++    DW_PERF_FRONT_GLASS, DW_PERF_FRONT_WATER, DW_PERF_DRAW_GLASS, DW_PERF_DRAW_WATER,
++    DW_PERF_GLASS_RESOLVE, DW_PERF_WATER_CAPTURE, DW_PERF_SUN_QUERY, DW_PERF_POINT_POOL_GROW,
+     DW_PERF_COUNT, DW_PERF_DROP, DW_PERF_LOCAL_PASS, DW_PERF_FIRE_PASS,
+     DW_PERF_CACHE_HIT, DW_PERF_CACHE_LATE_HIT, DW_PERF_CACHE_CAPTURE, DW_PERF_COUNTERS
+ } dwPerfStage_t;
+@@ -3414,6 +3419,8 @@ void DwPerfRenderEnd(void);
+ void DwPerfScene(void);
+ void DwPerfDrawStorageUsage(int total, int capacity);
+ void DwPerfDrawStorageGrowth(int previousCapacity, int capacity);
++void DwPerfPointShadowPool(void);
++void DwPerfCommandBatch(int bytes);
+ dwPerfScope_t DwPerfBegin(dwPerfStage_t kind, qboolean gpu);
+ void DwPerfEnd(dwPerfScope_t scope);
+ void DwPerfCount(dwPerfStage_t kind);
+diff --git a/SP/code/rend2/tr_main.c b/SP/code/rend2/tr_main.c
+index 009f281..e20993d 100644
+--- a/SP/code/rend2/tr_main.c
++++ b/SP/code/rend2/tr_main.c
+@@ -2696,8 +2696,14 @@ void R_SortDrawSurfs( drawSurf_t *drawSurfs, int numDrawSurfs ) {
+ 		}
+ 	}
+ 
+-	DW_QueuePlanarWater(drawSurfs,numDrawSurfs);
+-	DW_QueuePlanarGlass(drawSurfs,numDrawSurfs);
++	{
++		dwPerfScope_t perf = DwPerfBegin(DW_PERF_FRONT_WATER, qfalse);
++		DW_QueuePlanarWater(drawSurfs,numDrawSurfs);
++		DwPerfEnd(perf);
++		perf = DwPerfBegin(DW_PERF_FRONT_GLASS, qfalse);
++		DW_QueuePlanarGlass(drawSurfs,numDrawSurfs);
++		DwPerfEnd(perf);
++	}
+ 	R_AddDrawSurfCmd( drawSurfs, numDrawSurfs );
+ }
+ 
+@@ -3894,17 +3900,9 @@ void R_RenderDlightCubemaps(const refdef_t *fd)
+ 	if (tr.refdef.num_dlights <= 0 || !r_dlightShadowMaxLights)
+ 		return;
+ 
+-	persistentShadowBudget = r_dlightShadowMaxLights->integer;
+-	if (persistentShadowBudget < 0)
+-		persistentShadowBudget = 0;
+-	if (persistentShadowBudget > MAX_DLIGHT_SHADOWS)
+-		persistentShadowBudget = MAX_DLIGHT_SHADOWS;
+-	dynamicShadowBudget = 2;
+-	if (dynamicShadowBudget > MAX_DLIGHT_SHADOWS - persistentShadowBudget)
+-		dynamicShadowBudget = MAX_DLIGHT_SHADOWS - persistentShadowBudget;
+-	maxShadowLights = persistentShadowBudget + dynamicShadowBudget;
+-	if (maxShadowLights == 0)
+-		return;
++	maxShadowLights = R_DlightShadowBudget(&persistentShadowBudget);
++	dynamicShadowBudget = maxShadowLights - persistentShadowBudget;
++	R_EnsureDlightShadowImages(maxShadowLights);
+ 
+ 	// Reset for every scene invocation, including same-frame secondary views.
+ 	// Origins, radii, colors and eligibility remain immutable until this call returns.
+diff --git a/SP/code/rend2/tr_postprocess.c b/SP/code/rend2/tr_postprocess.c
+index 3d71f30..4320b4a 100644
+--- a/SP/code/rend2/tr_postprocess.c
++++ b/SP/code/rend2/tr_postprocess.c
+@@ -290,7 +290,11 @@ static qboolean RB_UpdateSunFlareVis(void)
+ 		ri.Printf(PRINT_DEVELOPER, "Waited %d iterations\n", iter);
+ 	}
+ 	
+-	qglGetQueryObjectuiv(tr.sunFlareQuery[tr.sunFlareQueryIndex], GL_QUERY_RESULT, &sampleCount);
++	{
++		dwPerfScope_t perf = DwPerfBegin(DW_PERF_SUN_QUERY, qfalse);
++		qglGetQueryObjectuiv(tr.sunFlareQuery[tr.sunFlareQueryIndex], GL_QUERY_RESULT, &sampleCount);
++		DwPerfEnd(perf);
++	}
+ 	return sampleCount > 0;
+ }
+ 
