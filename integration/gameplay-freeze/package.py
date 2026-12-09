@@ -22,9 +22,10 @@ RENDERER = 'renderer_sp_rend2_x64.dll'
 DIAGNOSTIC_EXE = 'ioWolfSP_Diagnostics.x64.exe'
 CHANGED = {f'SP/code/rend2/{name}' for name in (
     'qgl.h', 'tr_backend.c', 'tr_dw_perf.inc', 'tr_extensions.c', 'tr_init.c',
-    'tr_local.h', 'tr_postprocess.c',
+    'tr_local.h', 'tr_postprocess.c', 'tr_flares.c', 'tr_gpu_flare.inc',
+    'tr_gpu_flare_batch.inc', 'tr_vbo.c',
 )}
-ZIP_NAME = 'DarkWolf_Rend2_Gameplay_Freeze_Sun_Rays_Test_Win64'
+ZIP_NAME = 'DarkWolf_Rend2_Flare_CPU_Stall_Test_Win64'
 
 base_zip = Path('incoming/base.zip')
 assert digest(base_zip.read_bytes()) == BASE_ZIP
@@ -54,6 +55,7 @@ assert renderer != runtime[RENDERER]
 assert all(marker in renderer for marker in (
     b'DARKWOLF_PERF_SHADOW_POOL', b'point_shadow_pool', b'front_glass', b'draw_water', b'fixture_bsp_hash',
     b'r_dwSunRaysGpuQuery', b'sun_query_poll', b'sun_gpu_pending_views', b'world_color',
+    b'flare_gl_error_query', b'flare_gl_state_reads', b'flare_tess_orphan',
     b'r_dwWorldCutoutAA', b'r_dwGlassPlanes', b'r_dwWaterReflectStable', b'r_flareGpuVisibility',
 ))
 assert all(marker in engine for marker in (b'DARKWOLF_PERF_DIR', b'engine.tsv', b'command_exec_ms'))
@@ -78,18 +80,18 @@ results['docs/BASE_PERFORMANCE_INTERIM_README_RU.md'] = results.pop('README_RU.m
 results.update(runtime)
 results[DIAGNOSTIC_EXE] = engine
 for name in ('README_RU.md', 'DarkWolf_Freeze.ps1',
-             'RUN_DARKWOLF_FREEZE_GPU.bat', 'RUN_DARKWOLF_FREEZE_CONTROL.bat'):
+             'RUN_DARKWOLF_FLARE_STALL.bat',):
     results[name] = (DOCS / name).read_bytes()
 results['PERFORMANCE_TEST_MANIFEST.json'] = (json.dumps({
-    'status': 'GAMEPLAY_FREEZE_DIAGNOSTIC_TEST',
+    'status': 'FLARE_CPU_STALL_DIAGNOSTIC_TEST',
     'base_run': BASE_RUN,
     'base_commit': BASE_COMMIT,
     'base_runtime_zip_sha256': BASE_ZIP,
     'base_source_index_sha256': BASE_INDEX,
     'test_run': int(os.environ['GITHUB_RUN_ID']),
     'test_commit': os.environ['GITHUB_SHA'],
-    'previous_test_run': 48261799259,
-    'sun_rays_modes': {'control': 0, 'gpu': 1},
+    'previous_test_run': 48266889851,
+    'diagnostic_settings': {'r_dwSunRaysGpuQuery': 1, 'r_flareGpuVisibility': 2},
     'patch_sha256': digest((DOCS / 'renderer.patch').read_bytes()),
     'source_paths_changed': sorted(CHANGED),
     'replaced_runtime_file': RENDERER,
