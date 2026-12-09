@@ -1,0 +1,430 @@
+diff --git a/SP/code/rend2/qgl.h b/SP/code/rend2/qgl.h
+index 9d25e4d..4d9bedc 100644
+--- a/SP/code/rend2/qgl.h
++++ b/SP/code/rend2/qgl.h
+@@ -331,9 +331,16 @@ extern void (APIENTRYP qglPNTrianglesfATI)(GLenum pname, GLfloat param);
+ #endif
+ 
+ // OpenGL 3.0 specific
++#ifndef GL_QUERY_WAIT
++#define GL_QUERY_WAIT 0x8E13
++#endif
+ #define QGL_3_0_PROCS \
+ 	GLE(const GLubyte *, GetStringi, GLenum name, GLuint index) \
+ 
++#define QGL_CONDITIONAL_RENDER_PROCS \
++	GLE(void, BeginConditionalRender, GLuint id, GLenum mode) \
++	GLE(void, EndConditionalRender, void) \
++
+ // GL_ARB_framebuffer_object, built-in to OpenGL 3.0
+ #define QGL_ARB_framebuffer_object_PROCS \
+ 	GLE(void, BindRenderbuffer, GLenum target, GLuint renderbuffer) \
+@@ -417,6 +424,7 @@ QGL_1_3_PROCS;
+ QGL_1_5_PROCS;
+ QGL_2_0_PROCS;
+ QGL_3_0_PROCS;
++QGL_CONDITIONAL_RENDER_PROCS;
+ QGL_ARB_occlusion_query_PROCS;
+ QGL_ARB_framebuffer_object_PROCS;
+ QGL_ARB_vertex_array_object_PROCS;
+diff --git a/SP/code/rend2/tr_backend.c b/SP/code/rend2/tr_backend.c
+index fe4ae74..4d30f5a 100644
+--- a/SP/code/rend2/tr_backend.c
++++ b/SP/code/rend2/tr_backend.c
+@@ -2261,6 +2261,8 @@ const void	*RB_DrawSurfs( const void *data ) {
+     static backEndState_t dwPlanarSavedBackend;
+ 	const drawSurfsCommand_t	*cmd;
+ 	qboolean isShadowView;
++	qboolean traceWorld;
++	dwPerfScope_t worldPerf = {0};
+ 	qboolean dwPortalSkySingleSample = qfalse; // DARKWOLF_PORTAL_SKY_SINGLE_SAMPLE_UNIVERSAL_V1
+ 
+ 	// finish any 2D drawing if needed
+@@ -2299,6 +2301,9 @@ const void	*RB_DrawSurfs( const void *data ) {
+     }
+ 
+     isShadowView = !!(backEnd.viewParms.flags & VPF_DEPTHSHADOW);
++	traceWorld = dwRenderActive && !isShadowView && !(backEnd.viewParms.flags & VPF_SHADOWMAP) &&
++		!backEnd.viewParms.isPortal && !backEnd.viewParms.targetFbo &&
++		!(backEnd.refdef.rdflags & (RDF_NOWORLDMODEL | RDF_SKYBOXPORTAL));
+ 
+ 	/* DARKWOLF_PORTAL_SKY_SINGLE_SAMPLE_UNIVERSAL_V1
+ 	 * On the reported portal-sky maps dark 1px stipple persists with clouds disabled
+@@ -2343,11 +2348,19 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 		!backEnd.viewParms.isPortal &&
+ 		!(backEnd.refdef.rdflags & (RDF_NOWORLDMODEL | RDF_SKYBOXPORTAL)))
+ 	{
++		if (traceWorld)
++			worldPerf = DwPerfBegin(DW_PERF_WORLD_FIRE_ANCHORS, qfalse);
+ 		RB_FireV07CaptureDrawSurfs(cmd->drawSurfs, cmd->numDrawSurfs);
++		if (traceWorld)
++			DwPerfEnd(worldPerf);
+ 	}
+ 
+ 	// clear the z buffer, set the modelview, etc
++	if (traceWorld)
++		worldPerf = DwPerfBegin(DW_PERF_WORLD_SETUP, qfalse);
+ 	RB_BeginDrawingView ();
++	if (traceWorld)
++		DwPerfEnd(worldPerf);
+ 
+ 	if (glRefConfig.framebufferObject && (backEnd.viewParms.flags & VPF_DEPTHCLAMP) && glRefConfig.depthClamp)
+ 	{
+@@ -2415,6 +2428,8 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 
+ 		if (!isShadowView)
+ 		{
++			if (traceWorld)
++				worldPerf = DwPerfBegin(DW_PERF_WORLD_DEPTH_COPIES, qfalse);
+ 			if (tr.msaaResolveFbo && !dwPortalSkySingleSample)
+ 			{
+ 				// If we're using multisampling, resolve the depth first.
+@@ -2457,6 +2472,8 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 				fst1DepthReadyFrame = tr.frameCount;
+ 				fst1Stats.depthCopies++;
+ 			}
++			if (traceWorld)
++				DwPerfEnd(worldPerf);
+ 
+ 			if (r_sunlightMode->integer && backEnd.viewParms.flags & VPF_USESUNLIGHT)
+ 			{
+@@ -2464,6 +2481,8 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 				vec2_t texCoords[4];
+ 				vec4_t box;
+ 
++				if (traceWorld)
++					worldPerf = DwPerfBegin(DW_PERF_WORLD_LIGHTMASK, qfalse);
+ 				FBO_Bind(tr.screenShadowFbo);
+ 
+ 				box[0] = backEnd.viewParms.viewportX      * tr.screenShadowFbo->width / (float)glConfig.vidWidth;
+@@ -2565,6 +2584,8 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 
+ 					RB_InstantQuad2(quadVerts, texCoords);
+ 				}
++				if (traceWorld)
++					DwPerfEnd(worldPerf);
+ 			}
+ 
+ 			if (r_ssao->integer)
+@@ -2649,7 +2670,11 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 
+ 	if (!isShadowView)
+ 	{
++		if (traceWorld)
++			worldPerf = DwPerfBegin(DW_PERF_WORLD_COLOR, qfalse);
+ 		RB_RenderDrawSurfList( cmd->drawSurfs, cmd->numDrawSurfs );
++		if (traceWorld)
++			DwPerfEnd(worldPerf);
+ 
+ 		if (r_drawSun->integer)
+ 		{
+@@ -2659,6 +2684,8 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 		if (glRefConfig.framebufferObject && r_drawSunRays->integer)
+ 		{
+ 			FBO_t *oldFbo = glState.currentFBO;
++			if (traceWorld)
++				worldPerf = DwPerfBegin(DW_PERF_WORLD_SUN_MASK, qfalse);
+ 			FBO_Bind(tr.sunRaysFbo);
+ 			
+ 			qglClearColor( 0.0f, 0.0f, 0.0f, 1.0f );
+@@ -2678,13 +2705,19 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 			}
+ 
+ 			FBO_Bind(oldFbo);
++			if (traceWorld)
++				DwPerfEnd(worldPerf);
+ 		}
+ 
+ 		// darken down any stencil shadows
+ 		RB_ShadowFinish();		
+ 
+ 		// add light flares on lights that aren't obscured
++		if (traceWorld)
++			worldPerf = DwPerfBegin(DW_PERF_WORLD_FLARES, qfalse);
+ 		RB_RenderFlares();
++		if (traceWorld)
++			DwPerfEnd(worldPerf);
+ 	}
+ 
+ 	if (glRefConfig.framebufferObject && tr.renderCubeFbo && backEnd.viewParms.targetFbo == tr.renderCubeFbo)
+diff --git a/SP/code/rend2/tr_dw_perf.inc b/SP/code/rend2/tr_dw_perf.inc
+index 588b1c3..e5b6506 100644
+--- a/SP/code/rend2/tr_dw_perf.inc
++++ b/SP/code/rend2/tr_dw_perf.inc
+@@ -27,7 +27,10 @@ static const char *const dwPerfNames[] = {
+     "gpu_flare_test", "gpu_flare_draw",
+     "front_glass", "front_water", "draw_glass", "draw_water",
+     "glass_resolve", "water_capture", "sun_query_wait", "point_pool_grow",
+-    "front_static_lights", "front_fixture_rules", "depth_prepass"
++    "front_static_lights", "front_fixture_rules", "depth_prepass",
++    "sun_query_poll", "sun_query_gate",
++    "world_fire_anchors", "world_setup", "world_depth_copies", "world_lightmask",
++    "world_color", "world_sun_mask", "world_flares"
+ };
+ 
+ static dwPerfFile_t dwRenderLog, dwGpuLog;
+@@ -52,11 +55,11 @@ static uint64_t dwRenderStart, dwLastPresent;
+ static double dwCollectMs;
+ static double dwCpuTimes[DW_PERF_COUNT];
+ static unsigned int dwCounts[DW_PERF_COUNTERS];
+-static float dwCamera[3];
++static vec3_t dwCamera, dwViewForward;
+ static int dwSceneLights, dwSceneEntities, dwSceneSurfaces;
+ static int dwDrawStoragePeak, dwDrawStorageCapacity, dwDrawStorageGrowths;
+ static int dwCommandBatchCount, dwCommandBytesPeak;
+-static qboolean dwRenderActive;
++static qboolean dwRenderActive, dwDriverMemoryEnabled;
+ static unsigned int dwFlareEvents[DW_FLARE_EVENTS];
+ static int dwFlareRequestedMode, dwFlareActualMode;
+ static unsigned int dwGpuPrimaryRows, dwGpuFallbackRows;
+@@ -98,6 +101,8 @@ static void DwPerfHeader(dwPerfFile_t *file, const char *prefix)
+         DwPerfWrite(file, "\tpresent_interval_ms\tquery_collect_cpu_ms\tworld_cache_hits\tworld_cache_late_hits\tworld_cache_capture_attempts\tflare_mode_requested\tflare_mode_view\tflare_path\tflare_gpu_tests\tflare_gpu_draws\tflare_gpu_fallback_views\tflare_gpu_init\tflare_gpu_errors\tflare_gpu_prior_errors\tflare_gpu_pressure\tflare_batch_dispatches\tflare_batch_vertices\tflare_batch_copies");
+     if (file == &dwRenderLog)
+         DwPerfWrite(file, "\tglass_views\twater_views\tcommand_batches\tcommand_bytes_peak\tpoint_shadow_slots");
++    if (file == &dwRenderLog)
++        DwPerfWrite(file, "\tview_forward_x\tview_forward_y\tview_forward_z\tsun_gpu_mode\tsun_gpu_pending_views");
+     DwPerfWrite(file, "\n");
+     DwPerfFlush(file);
+ }
+@@ -157,7 +162,7 @@ static void DwRenderSettings(void)
+         "r_dwWaterMode", "r_dwWaterPlanar", "r_dwWaterPlanarQuality", "r_dwWaterOptics",
+         "r_dwWorldCutoutAA", "r_dwAlphaCutoutEdgeFix", "r_dwMsaaEdgeFix",
+         "r_forceSun", "r_ext_framebuffer_object", "r_displayRefresh", "r_fullscreen",
+-        "r_dlightWorldContainment", "r_dwA2C"
++        "r_dlightWorldContainment", "r_dwA2C", "r_dwSunRaysGpuQuery"
+     };
+     unsigned int i;
+     DwPerfWrite(&dwRenderLog, "settings\t%u\t%d\t", dwRenderFrame, dwRenderStamp);
+@@ -191,6 +196,12 @@ void DwPerfRenderInit(void)
+     DwPerfPointShadowPool();
+     dwSettingsStamp = -5000;
+     dwMemoryStamp = ri.Milliseconds();
++    {
++        const char *sampleMemory = SDL_getenv("DARKWOLF_PERF_NVX");
++        dwDriverMemoryEnabled = sampleMemory && !strcmp(sampleMemory, "1");
++    }
++    DwPerfWrite(&dwRenderLog, "freeze_diagnostics\t%d\tconditional_render=%d;nvx_polling=%d\n",
++        ri.Milliseconds(), qglBeginConditionalRender && qglEndConditionalRender, dwDriverMemoryEnabled);
+     dwLastPresent = 0;
+     {
+         int major = 0, minor = 0;
+@@ -296,6 +307,7 @@ void DwPerfRenderBegin(void)
+     dwFlareRequestedMode = ri.Cvar_VariableIntegerValue("r_flareGpuVisibility");
+     dwFlareActualMode = -1;
+     memset(dwCamera, 0, sizeof(dwCamera));
++    VectorClear(dwViewForward);
+     dwSceneLights = dwSceneEntities = dwSceneSurfaces = 0;
+     dwDrawStoragePeak = dwDrawStorageCapacity = dwDrawStorageGrowths = 0;
+     dwCommandBatchCount = dwCommandBytesPeak = 0;
+@@ -327,6 +339,7 @@ void DwPerfScene(void)
+     if (!dwRenderActive)
+         return;
+     VectorCopy(tr.refdef.vieworg, dwCamera);
++    VectorCopy(tr.refdef.viewaxis[0], dwViewForward);
+     dwSceneLights = tr.refdef.num_dlights;
+     dwSceneEntities = tr.refdef.num_entities;
+ }
+@@ -380,7 +393,7 @@ static void DwPerfDriverMemory(int now)
+ {
+     GLint availableKiB = -1, evictions = -1, evictedKiB = -1;
+     uint64_t start;
+-    if (glRefConfig.memInfo != MI_NVX || now - dwMemoryStamp < 2000)
++    if (!dwDriverMemoryEnabled || glRefConfig.memInfo != MI_NVX || now - dwMemoryStamp < 2000)
+         return;
+     dwMemoryStamp = now;
+     start = SDL_GetPerformanceCounter();
+@@ -424,6 +437,9 @@ void DwPerfRenderEnd(void)
+     DwPerfWrite(&dwRenderLog, "\t%u\t%u\t%d\t%d\t%d",
+         dwCounts[DW_PERF_DRAW_GLASS], dwCounts[DW_PERF_DRAW_WATER],
+         dwCommandBatchCount, dwCommandBytesPeak, tr.numPointShadowImages);
++    DwPerfWrite(&dwRenderLog, "\t%.5f\t%.5f\t%.5f\t%d\t%u",
++        dwViewForward[0], dwViewForward[1], dwViewForward[2],
++        r_dwSunRaysGpuQuery->integer, dwCounts[DW_PERF_SUN_QUERY_PENDING]);
+     DwPerfWrite(&dwRenderLog, "\n");
+     if (dwGpuCurrent) {
+         dwGpuCurrent->pending = dwGpuCurrent->lastEnd >= 0;
+diff --git a/SP/code/rend2/tr_extensions.c b/SP/code/rend2/tr_extensions.c
+index ebc985a..dbb0bdd 100644
+--- a/SP/code/rend2/tr_extensions.c
++++ b/SP/code/rend2/tr_extensions.c
+@@ -30,6 +30,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+ #include "tr_local.h"
+ #include "tr_dsa.h"
+ 
++#define GLE(ret, name, ...) name##proc *qgl##name;
++QGL_CONDITIONAL_RENDER_PROCS;
++#undef GLE
++
+ void GLimp_InitExtraExtensions(void)
+ {
+ 	char *extension;
+@@ -57,6 +61,14 @@ void GLimp_InitExtraExtensions(void)
+ 	glRefConfig.occlusionQuery = qtrue;
+ 	QGL_ARB_occlusion_query_PROCS;
+ 
++	// Optional desktop GL 3.0 entry points for Sun Rays.
++	qglBeginConditionalRender = NULL;
++	qglEndConditionalRender = NULL;
++	if (q_gl_version_at_least_3_0)
++	{
++		QGL_CONDITIONAL_RENDER_PROCS;
++	}
++
+ 	// OpenGL 3.0 - GL_ARB_framebuffer_object
+ 	extension = "GL_ARB_framebuffer_object";
+ 	glRefConfig.framebufferObject = qfalse;
+diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+index 2a26216..440a140 100644
+--- a/SP/code/rend2/tr_init.c
++++ b/SP/code/rend2/tr_init.c
+@@ -442,6 +442,7 @@ cvar_t  *r_forceSunLightScale;
+ cvar_t  *r_forceSunAmbientScale;
+ cvar_t  *r_sunlightMode;
+ cvar_t  *r_drawSunRays;
++cvar_t  *r_dwSunRaysGpuQuery;
+ cvar_t  *r_volumetricSun; // DARKWOLF_SUN_VOLUMETRIC_V0_3
+ cvar_t  *r_volumetricSunStrength;
+ cvar_t  *r_volumetricSunSaturation;
+@@ -2193,6 +2194,7 @@ void R_Register( void ) {
+ 	r_forceSunLightScale = ri.Cvar_Get( "r_forceSunLightScale", "1.0", CVAR_CHEAT );
+ 	r_forceSunAmbientScale = ri.Cvar_Get( "r_forceSunAmbientScale", "0.5", CVAR_CHEAT );
+ 	r_drawSunRays = ri.Cvar_Get( "r_drawSunRays", "0", CVAR_ARCHIVE | CVAR_LATCH );
++	r_dwSunRaysGpuQuery = ri.Cvar_Get("r_dwSunRaysGpuQuery", "0", CVAR_TEMP);
+ 	// DARKWOLF_SUN_VOLUMETRIC_V0_3: production defaults = approved v0.3 Ultra + E4.
+ 	r_volumetricSun = ri.Cvar_Get( "r_volumetricSun", "1", CVAR_ARCHIVE | CVAR_LATCH );
+ 	r_volumetricSunStrength = ri.Cvar_Get( "r_volumetricSunStrength", "0.72", CVAR_ARCHIVE );
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index c69cf47..f97b8cb 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -44,6 +44,7 @@ QGL_1_3_PROCS;
+ QGL_1_5_PROCS;
+ QGL_2_0_PROCS;
+ QGL_3_0_PROCS;
++QGL_CONDITIONAL_RENDER_PROCS;
+ QGL_ARB_occlusion_query_PROCS;
+ QGL_ARB_framebuffer_object_PROCS;
+ QGL_ARB_vertex_array_object_PROCS;
+@@ -2705,6 +2706,7 @@ extern  cvar_t  *r_forceSunLightScale;
+ extern  cvar_t  *r_forceSunAmbientScale;
+ extern  cvar_t  *r_sunlightMode;
+ extern  cvar_t  *r_drawSunRays;
++extern  cvar_t  *r_dwSunRaysGpuQuery;
+ extern  cvar_t  *r_volumetricSun; // DARKWOLF_SUN_VOLUMETRIC_V0_3
+ extern  cvar_t  *r_volumetricSunStrength;
+ extern  cvar_t  *r_volumetricSunSaturation;
+@@ -3406,8 +3408,12 @@ typedef enum {
+     DW_PERF_FRONT_GLASS, DW_PERF_FRONT_WATER, DW_PERF_DRAW_GLASS, DW_PERF_DRAW_WATER,
+     DW_PERF_GLASS_RESOLVE, DW_PERF_WATER_CAPTURE, DW_PERF_SUN_QUERY, DW_PERF_POINT_POOL_GROW,
+     DW_PERF_FRONT_STATIC_LIGHTS, DW_PERF_FRONT_FIXTURE_RULES, DW_PERF_DEPTH_PREPASS,
++    DW_PERF_SUN_QUERY_POLL, DW_PERF_SUN_QUERY_GATE,
++    DW_PERF_WORLD_FIRE_ANCHORS, DW_PERF_WORLD_SETUP, DW_PERF_WORLD_DEPTH_COPIES,
++    DW_PERF_WORLD_LIGHTMASK, DW_PERF_WORLD_COLOR, DW_PERF_WORLD_SUN_MASK, DW_PERF_WORLD_FLARES,
+     DW_PERF_COUNT, DW_PERF_DROP, DW_PERF_LOCAL_PASS, DW_PERF_FIRE_PASS,
+-    DW_PERF_CACHE_HIT, DW_PERF_CACHE_LATE_HIT, DW_PERF_CACHE_CAPTURE, DW_PERF_COUNTERS
++    DW_PERF_CACHE_HIT, DW_PERF_CACHE_LATE_HIT, DW_PERF_CACHE_CAPTURE,
++    DW_PERF_SUN_QUERY_PENDING, DW_PERF_COUNTERS
+ } dwPerfStage_t;
+ 
+ typedef struct {
+diff --git a/SP/code/rend2/tr_postprocess.c b/SP/code/rend2/tr_postprocess.c
+index 4320b4a..d198cb2 100644
+--- a/SP/code/rend2/tr_postprocess.c
++++ b/SP/code/rend2/tr_postprocess.c
+@@ -265,9 +265,11 @@ static void RB_RadialBlur(FBO_t *srcFbo, FBO_t *dstFbo, int passes, float stretc
+ }
+ 
+ 
+-static qboolean RB_UpdateSunFlareVis(void)
++static qboolean RB_UpdateSunFlareVis(GLuint *pendingQuery)
+ {
++	GLuint query;
+ 	GLuint sampleCount = 0;
++	*pendingQuery = 0;
+ 	if (!glRefConfig.occlusionQuery)
+ 		return qtrue;
+ 
+@@ -275,24 +277,25 @@ static qboolean RB_UpdateSunFlareVis(void)
+ 	if (!tr.sunFlareQueryActive[tr.sunFlareQueryIndex])
+ 		return qtrue;
+ 
+-	/* debug code */
+-	if (0)
++	query = tr.sunFlareQuery[tr.sunFlareQueryIndex];
++	if (r_dwSunRaysGpuQuery->integer && qglGetQueryObjectiv &&
++		qglBeginConditionalRender && qglEndConditionalRender)
+ 	{
+-		int iter;
+-		for (iter=0 ; ; ++iter)
++		GLint available = GL_FALSE;
++		dwPerfScope_t perf = DwPerfBegin(DW_PERF_SUN_QUERY_POLL, qfalse);
++		qglGetQueryObjectiv(query, GL_QUERY_RESULT_AVAILABLE, &available);
++		DwPerfEnd(perf);
++		if (!available)
+ 		{
+-			GLint available = 0;
+-			qglGetQueryObjectiv(tr.sunFlareQuery[tr.sunFlareQueryIndex], GL_QUERY_RESULT_AVAILABLE, &available);
+-			if (available)
+-				break;
++			*pendingQuery = query;
++			DwPerfCount(DW_PERF_SUN_QUERY_PENDING);
++			return qtrue;
+ 		}
+-
+-		ri.Printf(PRINT_DEVELOPER, "Waited %d iterations\n", iter);
+ 	}
+-	
++
+ 	{
+ 		dwPerfScope_t perf = DwPerfBegin(DW_PERF_SUN_QUERY, qfalse);
+-		qglGetQueryObjectuiv(tr.sunFlareQuery[tr.sunFlareQueryIndex], GL_QUERY_RESULT, &sampleCount);
++		qglGetQueryObjectuiv(query, GL_QUERY_RESULT, &sampleCount);
+ 		DwPerfEnd(perf);
+ 	}
+ 	return sampleCount > 0;
+@@ -304,6 +307,7 @@ void RB_SunRays(FBO_t *srcFbo, ivec4_t srcBox, FBO_t *dstFbo, ivec4_t dstBox)
+ 	float dot;
+ 	const float cutoff = 0.25f;
+ 	qboolean colorize = qtrue;
++	GLuint pendingQuery;
+ 
+ //	float w, h, w2, h2;
+ 	mat4_t mvp;
+@@ -313,7 +317,7 @@ void RB_SunRays(FBO_t *srcFbo, ivec4_t srcBox, FBO_t *dstFbo, ivec4_t dstBox)
+ 	if (dot < cutoff)
+ 		return;
+ 
+-	if (!RB_UpdateSunFlareVis())
++	if (!RB_UpdateSunFlareVis(&pendingQuery))
+ 		return;
+ 
+ 	// From RB_DrawSun()
+@@ -340,6 +344,15 @@ void RB_SunRays(FBO_t *srcFbo, ivec4_t srcBox, FBO_t *dstFbo, ivec4_t dstBox)
+ 	pos[0] = 0.5f + hpos[0] * hpos[3];
+ 	pos[1] = 0.5f + hpos[1] * hpos[3];
+ 
++	// GL_QUERY_WAIT preserves the exact tested predicate for this query.
++	// Keep the final additive draw inside the scope even when the mask is empty.
++	if (pendingQuery)
++	{
++		dwPerfScope_t perf = DwPerfBegin(DW_PERF_SUN_QUERY_GATE, qfalse);
++		qglBeginConditionalRender(pendingQuery, GL_QUERY_WAIT);
++		DwPerfEnd(perf);
++	}
++
+ 	// initialize quarter buffers
+ 	{
+ 		float mul = 1.f;
+@@ -391,6 +404,12 @@ void RB_SunRays(FBO_t *srcFbo, ivec4_t srcBox, FBO_t *dstFbo, ivec4_t dstBox)
+ 
+ 		FBO_Blit(tr.quarterFbo[0], NULL, NULL, dstFbo, dstBox, NULL, color, GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE);
+ 	}
++	if (pendingQuery)
++	{
++		dwPerfScope_t perf = DwPerfBegin(DW_PERF_SUN_QUERY_GATE, qfalse);
++		qglEndConditionalRender();
++		DwPerfEnd(perf);
++	}
+ }
+ 
+ static void RB_BlurAxis(FBO_t *srcFbo, FBO_t *dstFbo, float strength, qboolean horizontal)
