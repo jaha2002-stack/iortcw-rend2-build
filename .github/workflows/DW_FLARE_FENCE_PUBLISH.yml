@@ -1,0 +1,40 @@
+name: Publish the verified Flare Fence test ZIP
+
+on:
+  push:
+    branches: [test/dw-flare-fence-20261209]
+    paths: ['.github/workflows/DW_FLARE_FENCE_PUBLISH.yml']
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'jaha2002-stack/iortcw-rend2-build'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-flare-fence-test-20261209
+      BUILD_RUN: '48307866855'
+      RELEASE_ID: '475202531'
+      BUILD_SHA: f6646890d002e87bfe93e6c3a1164faa411259d3
+    steps:
+      - name: Upload existing verified package to its release draft
+        run: |
+          set -euo pipefail
+          ref="repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG"
+          gh api "$ref" | jq -e --arg sha "$BUILD_SHA" '.object.sha == $sha'
+          api="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
+          gh api "$api" | jq -e --arg tag "$TAG" --arg sha "$BUILD_SHA" \
+            '.draft and .tag_name == $tag and .target_commitish == $sha and (.assets | length) == 0'
+          gh run download "$BUILD_RUN" -R "$GITHUB_REPOSITORY" \
+            -n DarkWolf_Rend2_Flare_Fence_Test_Win64 -D dist
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" dist/*
+          for file in dist/*; do
+            sum="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            gh api "$api" | jq -e --arg name "$(basename "$file")" --arg digest "$sum" \
+              'any(.assets[]; .name == $name and .digest == $digest and .state == "uploaded")'
+          done
