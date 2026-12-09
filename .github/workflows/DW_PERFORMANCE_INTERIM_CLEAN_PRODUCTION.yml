@@ -1,0 +1,101 @@
+name: DarkWolf Rend2 Performance Interim Clean Production
+
+on:
+  push:
+    branches: [release/dw-performance-interim-clean-20261209]
+    paths:
+      - '.github/workflows/DW_PERFORMANCE_INTERIM_CLEAN_PRODUCTION.yml'
+      - 'integration/performance-interim-production/**'
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: dw-performance-interim-clean-production
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify both successful runs and their release archives
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/47313403325" | jq -e '
+            .status == "completed" and .conclusion == "success" and
+            .head_sha == "dc19568bd666e34304e4e14ee0c4bb8c70d60111"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48261799259" | jq -e '
+            .status == "completed" and .conclusion == "success" and
+            .head_sha == "b753e96956a971f58e05e44c355145f5eca721dd"'
+          mkdir incoming source
+          gh release download darkwolf-world-cutout-aa-v3-clean-production-20261204 \
+            -R "$GITHUB_REPOSITORY" -p '*Clean_Production_Win64.zip' -p '*Exact_Source.tar.gz' -D incoming
+          gh release download dw-light-registry-performance-test-20261209 \
+            -R "$GITHUB_REPOSITORY" -p DarkWolf_Rend2_Light_Registry_Performance_Test_Win64.zip -D incoming
+          mv incoming/*Clean_Production_Win64.zip incoming/base.zip
+          mv incoming/*Exact_Source.tar.gz incoming/source.tar.gz
+          mv incoming/*Performance_Test_Win64.zip incoming/test.zip
+          cat <<'SUMS' | sha256sum -c
+          ae669e3eda8f6a7a82767454a0b8972d6ea240b0b133813a48581be36dafbd3e  incoming/base.zip
+          f465e83bf86229d867e0866f19cf0463a243f9dd6adc455789d71922617e68da  incoming/source.tar.gz
+          15b9a71b05641c19240104dd4c8d5e2360835d6b4e033c579e194cd1846e7acf  incoming/test.zip
+          5bddd9ba510e4f606c8b55bb5e905d499a0b7f72cbe360b046225168e27c4ada  integration/performance-december/renderer.patch
+          SUMS
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+          git -C source init -q
+          patch="$PWD/integration/performance-december/renderer.patch"
+          git -C source apply --check --whitespace=error-all "$patch"
+          git -C source apply --whitespace=error-all "$patch"
+      - name: Verify code and package unchanged Win64 binaries
+        run: |
+          python3 -B integration/performance-december/check-shadow-pool.py source
+          python3 -B integration/performance-december/check-fixture-bsp.py source
+          python3 -B integration/performance-december/check-light-registry.py source
+          python3 -B integration/forcesun-transition/check.py source
+          python3 -B integration/performance-interim-production/package.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Performance_Interim_Clean_Production
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+
+  release:
+    needs: package
+    if: github.repository == 'jaha2002-stack/iortcw-rend2-build' && github.ref == 'refs/heads/release/dw-performance-interim-clean-20261209'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: darkwolf-performance-interim-clean-production-20261209
+    steps:
+      - name: Publish verified interim Clean Production
+        run: |
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" \
+            -n DarkWolf_Rend2_Performance_Interim_Clean_Production -D dist
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title 'DarkWolf Rend2 — Performance Interim Clean Production (Win64)' \
+            --notes-file dist/PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md dist/*
+          release_id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name==$tag) | .id')"
+          test -n "$release_id"
+          api="repos/$GITHUB_REPOSITORY/releases/$release_id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha and (.assets|length)==5'
+          for file in dist/*; do
+            expected="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            gh api "$api" | jq -e --arg n "$(basename "$file")" --arg d "$expected" '
+              any(.assets[]; .name==$n and .digest==$d and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=false -f make_latest=false --jq .html_url
+          gh api "$api" | jq -e '.draft==false and .prerelease==false'
