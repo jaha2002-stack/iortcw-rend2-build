@@ -46,6 +46,48 @@ index 5e74c48..fe4ae74 100644
              else if (sceneFlags & RDF_NOWORLDMODEL || draw->viewParms.targetFbo || draw->viewParms.isPortal)
                  kind = DW_PERF_DRAW_OTHER;
              else if (dwRenderActive)
+diff --git a/SP/code/rend2/tr_bsp.c b/SP/code/rend2/tr_bsp.c
+index 471a0c3..631e78f 100644
+--- a/SP/code/rend2/tr_bsp.c
++++ b/SP/code/rend2/tr_bsp.c
+@@ -2902,6 +2902,7 @@ Called directly from cgame
+ */
+ void RE_LoadWorldMap( const char *name ) {
+ 	int			i;
++	long		fileLength;
+ 	dheader_t	*header;
+ 	union {
+ 		byte *b;
+@@ -2962,10 +2963,14 @@ void RE_LoadWorldMap( const char *name ) {
+ 	tr.worldMapLoaded = qtrue;
+ 
+ 	// load it
+-    ri.FS_ReadFile( name, &buffer.v );
++	fileLength = ri.FS_ReadFile( name, &buffer.v );
+ 	if ( !buffer.b ) {
+ 		ri.Error (ERR_DROP, "RE_LoadWorldMap: %s not found", name);
+ 	}
++	if (fileLength < (long)sizeof(dheader_t)) {
++		ri.FS_FreeFile(buffer.v);
++		ri.Error(ERR_DROP, "RE_LoadWorldMap: %s has a truncated BSP header", name);
++	}
+ 
+ 	// clear tr.world so if the level fails to load, the next
+ 	// try will not look at the partially loaded version
+@@ -2991,6 +2996,13 @@ void RE_LoadWorldMap( const char *name ) {
+ 	}
+ #endif
+ 
++	// The fire and electric profiles use the same hash of the raw BSP.
++	// Store it before endian conversion or any loader edits to the buffer.
++	if (fileLength <= 0x7fffffffL) {
++		s_worldData.fixtureBspHash = R_IFLC_Hash(buffer.b, (int)fileLength);
++		DwPerfFixtureBspHash(s_worldData.baseName, (int)fileLength, s_worldData.fixtureBspHash);
++	}
++
+ 	// swap all the lumps
+ 	for (i=0 ; i<sizeof(dheader_t)/4 ; i++) {
+ 		((int *)header)[i] = LittleLong ( ((int *)header)[i]);
 diff --git a/SP/code/rend2/tr_cmds.c b/SP/code/rend2/tr_cmds.c
 index 904fb40..c791789 100644
 --- a/SP/code/rend2/tr_cmds.c
@@ -59,7 +101,7 @@ index 904fb40..c791789 100644
  	*( int * )( cmdList->cmds + cmdList->used ) = RC_END_OF_LIST;
  
 diff --git a/SP/code/rend2/tr_dw_perf.inc b/SP/code/rend2/tr_dw_perf.inc
-index a37cd45..482c057 100644
+index a37cd45..588b1c3 100644
 --- a/SP/code/rend2/tr_dw_perf.inc
 +++ b/SP/code/rend2/tr_dw_perf.inc
 @@ -24,7 +24,10 @@ static const char *const dwPerfNames[] = {
@@ -132,7 +174,7 @@ index a37cd45..482c057 100644
      dwCollectMs = 0;
      if (!dwQueryCounter)
          return;
-@@ -336,6 +350,41 @@ void DwPerfDrawStorageGrowth(int previousCapacity, int capacity)
+@@ -336,6 +350,48 @@ void DwPerfDrawStorageGrowth(int previousCapacity, int capacity)
      DwPerfFlush(&dwRenderLog);
  }
  
@@ -155,6 +197,13 @@ index a37cd45..482c057 100644
 +    }
 +}
 +
++void DwPerfFixtureBspHash(const char *map, int bytes, unsigned int hash)
++{
++    if (dwRenderLog.stream)
++        DwPerfWrite(&dwRenderLog, "fixture_bsp_hash\t%d\t%s\t%d\t%08x\n",
++            ri.Milliseconds(), map, bytes, hash);
++}
++
 +static void DwPerfDriverMemory(int now)
 +{
 +    GLint availableKiB = -1, evictions = -1, evictedKiB = -1;
@@ -174,7 +223,7 @@ index a37cd45..482c057 100644
  void DwPerfRenderEnd(void)
  {
      int now, i;
-@@ -365,6 +414,9 @@ void DwPerfRenderEnd(void)
+@@ -365,6 +421,9 @@ void DwPerfRenderEnd(void)
              (dwCounts[DW_PERF_FLARE_READ] ? "legacy" : "none"));
      for (i = 0; i < DW_FLARE_EVENTS; ++i)
          DwPerfWrite(&dwRenderLog, "\t%u", dwFlareEvents[i]);
@@ -184,7 +233,7 @@ index a37cd45..482c057 100644
      DwPerfWrite(&dwRenderLog, "\n");
      if (dwGpuCurrent) {
          dwGpuCurrent->pending = dwGpuCurrent->lastEnd >= 0;
-@@ -374,6 +426,7 @@ void DwPerfRenderEnd(void)
+@@ -374,6 +433,7 @@ void DwPerfRenderEnd(void)
      dwRenderActive = qfalse;
  
      now = ri.Milliseconds();
@@ -220,6 +269,72 @@ index 5f30536..18c058d 100644
      tr.dwWaterCaptureValid=(colorError==GL_NO_ERROR && depthError==GL_NO_ERROR && restoreError==GL_NO_ERROR);
      if (!tr.dwWaterCaptureValid) {
          ri.Printf(PRINT_WARNING,"DW Water V3A.1 BLIT_FAIL colorOrCombined=0x%x depth=0x%x restore=0x%x prior=0x%x\n",
+diff --git a/SP/code/rend2/tr_elss.inc b/SP/code/rend2/tr_elss.inc
+index 3369bfc..4afbdd9 100644
+--- a/SP/code/rend2/tr_elss.inc
++++ b/SP/code/rend2/tr_elss.inc
+@@ -192,13 +192,16 @@ bad:
+ 
+ static qboolean R_ELSS_EnsureMap(void)
+ {
+-    char path[MAX_QPATH];void *raw=NULL;long length;
+     if(!tr.world||!R_IFLC_SafeMapName(tr.world->baseName))return qfalse;
+     if(s_elssReady&&!strcmp(s_elssMap,tr.world->baseName))return qtrue;
+     if(s_elssDirty)ri.Printf(PRINT_WARNING,"ELSS: unsaved overrides discarded on world change.\n");
+     s_elssReady=s_elssDirty=s_elssOverflow=qfalse;s_elssOwnerCount=0;s_elssSelected=s_elssPickCursor=-1;s_elssPickCount=0;memset(s_elssProfiles,0,sizeof(s_elssProfiles));R_ELSS_ResetFixtures();
+-    Q_strncpyz(s_elssMap,tr.world->baseName,sizeof(s_elssMap));Com_sprintf(path,sizeof(path),"maps/%s.bsp",s_elssMap);length=ri.FS_ReadFile(path,&raw);
+-    if(length<=0||length>0x7fffffffL||!raw){if(raw)ri.FS_FreeFile(raw);return qfalse;}s_elssFingerprint=R_IFLC_Hash(raw,(int)length);ri.FS_FreeFile(raw);s_elssReady=qtrue;R_ELSS_Load(qfalse);return qtrue;
++    Q_strncpyz(s_elssMap,tr.world->baseName,sizeof(s_elssMap));
++    if (!tr.world->fixtureBspHash) return qfalse;
++    s_elssFingerprint = tr.world->fixtureBspHash;
++    s_elssReady = qtrue;
++    R_ELSS_Load(qfalse);
++    return qtrue;
+ }
+ 
+ void R_ELSS_ResetWorld(void)
+diff --git a/SP/code/rend2/tr_iflc.inc b/SP/code/rend2/tr_iflc.inc
+index 3170629..7c4df0b 100644
+--- a/SP/code/rend2/tr_iflc.inc
++++ b/SP/code/rend2/tr_iflc.inc
+@@ -87,7 +87,7 @@ static float R_IFLC_DistanceSquared(const vec3_t a, const vec3_t b)
+ 	return DotProduct(delta, delta);
+ }
+ 
+-static unsigned int R_IFLC_Hash(const void *data, int length)
++unsigned int R_IFLC_Hash(const void *data, int length)
+ {
+ 	const byte *p = (const byte *)data;
+ 	unsigned int hash = 2166136261u;
+@@ -191,9 +191,7 @@ void R_IFLC_ResetWorld(void)
+ static qboolean R_IFLC_EnsureCatalog(void)
+ {
+ 	int i, j;
+-	void *raw = NULL;
+-	long length;
+-	char path[MAX_QPATH], key[96];
++	char key[96];
+ 	if (!tr.world || !tr.world->entityString || !R_IFLC_SafeMapName(tr.world->baseName)) return qfalse;
+ 	if (s_iflcReady && !strcmp(s_iflcMap, tr.world->baseName) &&
+ 		s_iflcGeneration == s_staticPromotePersistentBuildGeneration) return qtrue;
+@@ -209,15 +207,11 @@ static qboolean R_IFLC_EnsureCatalog(void)
+ 	s_iflcCatalogOverflow = qfalse;
+ 	memset(s_iflcProfiles, 0, sizeof(s_iflcProfiles));
+ 	Q_strncpyz(s_iflcMap, tr.world->baseName, sizeof(s_iflcMap));
+-	Com_sprintf(path, sizeof(path), "maps/%s.bsp", s_iflcMap);
+-	length = ri.FS_ReadFile(path, &raw);
+-	if (length <= 0 || length > 0x7fffffffL || !raw) {
+-		if (raw) ri.FS_FreeFile(raw);
++	if (!tr.world->fixtureBspHash) {
+ 		ri.Printf(PRINT_WARNING, "IFLC: cannot fingerprint BSP; editing disabled.\n");
+ 		return qfalse;
+ 	}
+-	s_iflcFingerprint = R_IFLC_Hash(raw, (int)length);
+-	ri.FS_FreeFile(raw);
++	s_iflcFingerprint = tr.world->fixtureBspHash;
+ 	for (i = 0; i < tr.world->numWorldSurfaces; ++i) {
+ 		iflcSurface_t *surface;
+ 		vec3_t center;
 diff --git a/SP/code/rend2/tr_image.c b/SP/code/rend2/tr_image.c
 index b4d08b5..596bdaf 100644
 --- a/SP/code/rend2/tr_image.c
@@ -281,10 +396,18 @@ index b4d08b5..596bdaf 100644
  		{
  			image_t *cube = R_CreateImage(va("*dlightWorld%i", x), NULL,
 diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
-index eb09a5a..7a11581 100644
+index eb09a5a..c69cf47 100644
 --- a/SP/code/rend2/tr_local.h
 +++ b/SP/code/rend2/tr_local.h
-@@ -1860,6 +1860,7 @@ typedef struct {
+@@ -1457,6 +1457,7 @@ typedef struct {
+ 	char		baseName[MAX_QPATH];	// ie: tim_dm2
+ 
+ 	int			dataSize;
++	unsigned int fixtureBspHash;
+ 
+ 	int			numShaders;
+ 	dshader_t	*shaders;
+@@ -1860,6 +1861,7 @@ typedef struct {
  	image_t					*identityLightImage;	// full of tr.identityLightByte
  
  	image_t                 *shadowCubemaps[MAX_DLIGHT_SHADOWS];
@@ -292,7 +415,15 @@ index eb09a5a..7a11581 100644
  	image_t                 *dlightWorldCubemaps[DLIGHT_WORLD_CACHE_MAX];
  	FBO_t                   *dlightWorldFbo;
  	dlightWorldCache_t       dlightWorldCache[DLIGHT_WORLD_CACHE_MAX];
-@@ -2989,6 +2990,8 @@ void	R_InitFogTable( void );
+@@ -2556,6 +2558,7 @@ extern cvar_t *r_dwFireVolFLCFade;
+ extern cvar_t *r_dwFireVolFlashDiag;
+ extern cvar_t *r_dwElectricLightControl;
+ void R_IFLC_ResetWorld(void);
++unsigned int R_IFLC_Hash(const void *data, int length);
+ void R_ElectricFixtureReset(void);
+ int R_ElectricFixtureForLightAuto(const dlight_t *dl);
+ int R_ElectricFixtureForLight(const dlight_t *dl);
+@@ -2989,6 +2992,8 @@ void	R_InitFogTable( void );
  float	R_FogFactor( float s, float t );
  void	R_InitImages( void );
  void	R_DeleteTextures( void );
@@ -301,7 +432,7 @@ index eb09a5a..7a11581 100644
  int		R_SumOfUsedImages( void );
  void	R_InitSkins( void );
  skin_t	*R_GetSkinByHandle( qhandle_t hSkin );
-@@ -3398,6 +3401,9 @@ typedef enum {
+@@ -3398,6 +3403,9 @@ typedef enum {
      DW_PERF_TONEMAP, DW_PERF_BLOOM_FINAL, DW_PERF_SUN_RAYS, DW_PERF_FINAL_FX,
      DW_PERF_FINISH, DW_PERF_PRESENT, DW_PERF_FLARE_READ,
      DW_PERF_GPU_FLARE_TEST, DW_PERF_GPU_FLARE_DRAW,
@@ -311,12 +442,13 @@ index eb09a5a..7a11581 100644
      DW_PERF_COUNT, DW_PERF_DROP, DW_PERF_LOCAL_PASS, DW_PERF_FIRE_PASS,
      DW_PERF_CACHE_HIT, DW_PERF_CACHE_LATE_HIT, DW_PERF_CACHE_CAPTURE, DW_PERF_COUNTERS
  } dwPerfStage_t;
-@@ -3414,6 +3420,8 @@ void DwPerfRenderEnd(void);
+@@ -3414,6 +3422,9 @@ void DwPerfRenderEnd(void);
  void DwPerfScene(void);
  void DwPerfDrawStorageUsage(int total, int capacity);
  void DwPerfDrawStorageGrowth(int previousCapacity, int capacity);
 +void DwPerfPointShadowPool(void);
 +void DwPerfCommandBatch(int bytes);
++void DwPerfFixtureBspHash(const char *map, int bytes, unsigned int hash);
  dwPerfScope_t DwPerfBegin(dwPerfStage_t kind, qboolean gpu);
  void DwPerfEnd(dwPerfScope_t scope);
  void DwPerfCount(dwPerfStage_t kind);

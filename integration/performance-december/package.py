@@ -23,8 +23,9 @@ DIAGNOSTIC_EXE = 'ioWolfSP_Diagnostics.x64.exe'
 CHANGED = {f'SP/code/rend2/{name}' for name in (
     'tr_backend.c', 'tr_cmds.c', 'tr_dw_perf.inc', 'tr_dw_water.inc',
     'tr_image.c', 'tr_local.h', 'tr_main.c', 'tr_postprocess.c', 'tr_scene.c',
+    'tr_bsp.c', 'tr_iflc.inc', 'tr_elss.inc',
 )}
-ZIP_NAME = 'DarkWolf_Rend2_Performance_20261209_Test_Win64'
+ZIP_NAME = 'DarkWolf_Rend2_Fixture_Load_Performance_Test_Win64'
 
 base_zip = Path('incoming/base.zip')
 assert digest(base_zip.read_bytes()) == BASE_ZIP
@@ -52,7 +53,7 @@ exe = build / 'ioWolfSP.x64.exe'
 engine = exe.read_bytes()
 assert renderer != runtime[RENDERER]
 assert all(marker in renderer for marker in (
-    b'DARKWOLF_PERF_SHADOW_POOL', b'point_shadow_pool', b'front_glass', b'draw_water',
+    b'DARKWOLF_PERF_SHADOW_POOL', b'point_shadow_pool', b'front_glass', b'draw_water', b'fixture_bsp_hash',
     b'r_dwWorldCutoutAA', b'r_dwGlassPlanes', b'r_dwWaterReflectStable', b'r_flareGpuVisibility',
 ))
 assert all(marker in engine for marker in (b'DARKWOLF_PERF_DIR', b'engine.tsv', b'command_exec_ms'))
@@ -86,6 +87,7 @@ results['PERFORMANCE_TEST_MANIFEST.json'] = (json.dumps({
     'base_source_index_sha256': BASE_INDEX,
     'test_run': int(os.environ['GITHUB_RUN_ID']),
     'test_commit': os.environ['GITHUB_SHA'],
+    'previous_test_run': 48241520841,
     'patch_sha256': digest((DOCS / 'renderer.patch').read_bytes()),
     'source_paths_changed': sorted(CHANGED),
     'replaced_runtime_file': RENDERER,
