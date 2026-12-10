@@ -1,4 +1,4 @@
-param([string]$HomePath, [ValidateSet('state-cache', 'control')][string]$FlareChecks = 'state-cache')
+param([string]$HomePath, [ValidateSet('direct', 'control')][string]$CaptureMode = 'direct')
 $ErrorActionPreference = 'Stop'
 $Root = $PSScriptRoot
 $Game = Join-Path $Root 'ioWolfSP_Diagnostics.x64.exe'
@@ -18,18 +18,18 @@ if (!$HomePath -or !(Test-Path -LiteralPath $HomePath -PathType Container)) {
 }
 $GameHome = (Resolve-Path -LiteralPath $HomePath).Path.TrimEnd('\')
 $LogRoot = Join-Path $Root 'DarkWolf_Performance_Logs'
-$Session = Join-Path $LogRoot ('capture-flare-{0}-{1}-{2}' -f $FlareChecks, (Get-Date -Format 'yyyyMMdd-HHmmss'), ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+$Session = Join-Path $LogRoot ('capture-world-shadow-{0}-{1}-{2}' -f $CaptureMode, (Get-Date -Format 'yyyyMMdd-HHmmss'), ([guid]::NewGuid().ToString('N').Substring(0, 8)))
 New-Item -ItemType Directory -Path $Session -Force | Out-Null
 $Started = Get-Date
 $Utc = $Started.ToUniversalTime().ToString('o')
 $env:DARKWOLF_PERF_DIR = $Session
 $env:DARKWOLF_PERF_SHADOW_POOL = 'budgeted'
 $env:DARKWOLF_PERF_NVX = '0'
-$FrameChecksEnabled = 3 + [int]($FlareChecks -eq 'state-cache')
-$launch = ('+set fs_basepath "{0}" +set fs_homepath "{1}" +set cl_renderer rend2 +set r_renderer rend2 +set com_recommendedSet 1 +set r_dwSunRaysGpuQuery 1 +set r_flareGpuVisibility 2 +set r_dwFlareFrameErrors {2}' -f $Root, $GameHome, $FrameChecksEnabled)
+$DirectCapture = [int]($CaptureMode -eq 'direct')
+$launch = ('+set fs_basepath "{0}" +set fs_homepath "{1}" +set cl_renderer rend2 +set r_renderer rend2 +set com_recommendedSet 1 +set r_dwSunRaysGpuQuery 1 +set r_flareGpuVisibility 2 +set r_dwFlareFrameErrors 4 +set r_dwWorldDirectCapture {2}' -f $Root, $GameHome, $DirectCapture)
 $proc = Start-Process -FilePath $Game -ArgumentList $launch -WorkingDirectory $Root -PassThru
 Remove-Item Env:DARKWOLF_PERF_DIR, Env:DARKWOLF_PERF_SHADOW_POOL, Env:DARKWOLF_PERF_NVX
-"start_utc=`t$Utc`r`npid=`t$($proc.Id)`r`nshadow_pool=`tbudgeted`r`nsun_rays_query=`tgpu`r`nflare_gpu_visibility=`t2`r`nflare_frame_checks=`t$FlareChecks" | Set-Content -LiteralPath (Join-Path $Session 'session.txt') -Encoding UTF8
+"start_utc=`t$Utc`r`npid=`t$($proc.Id)`r`nshadow_pool=`tbudgeted`r`nsun_rays_query=`tgpu`r`nflare_gpu_visibility=`t2`r`nflare_frame_checks=`t4`r`nworld_shadow_capture=`t$CaptureMode" | Set-Content -LiteralPath (Join-Path $Session 'session.txt') -Encoding UTF8
 "elapsed_s`tworking_set_bytes`tprivate_bytes`tprocess_cpu_seconds" | Set-Content -LiteralPath (Join-Path $Session 'memory.tsv') -Encoding ASCII
 "elapsed_s`tmodule`tbase_hex`tsize_bytes" | Set-Content -LiteralPath (Join-Path $Session 'modules.tsv') -Encoding UTF8
 $gpuFile = Join-Path $Session 'gpu-memory.tsv'
