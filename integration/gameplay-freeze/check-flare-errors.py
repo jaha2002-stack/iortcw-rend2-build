@@ -1,6 +1,7 @@
 """Exercise the actual flare completion queries and GL error classifier."""
 
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -11,7 +12,7 @@ batch = (root / "tr_gpu_flare_batch.inc").read_text()
 backend = (root / "tr_backend.c").read_text()
 cmds = (root / "tr_cmds.c").read_text()
 
-classifier = gpu[gpu.index("static qboolean GF_CheckErrors("):gpu.index("static void GF_Restore(")]
+classifier = gpu[gpu.index("static qboolean GF_CheckErrors("):gpu.index("static void GF_RestoreWithDepthUnit(")]
 invalidate = batch[batch.index("void RB_GPUFlareInvalidateMarker("):batch.index("static void GF_BatchShutdown(")]
 frame_check = batch[batch.index("static void GF_BatchCheckCompletedFrame("):batch.index("static void GF_BatchMode(")]
 swap = backend[backend.index("const void\t*RB_SwapBuffers("):backend.index("const void *RB_CapShadowMap(")]
@@ -20,6 +21,18 @@ assert swap.index("RB_GPUFlareMarkFrame();") < swap.index("GLimp_EndFrame();")
 assert swap.index("GLimp_EndFrame();") < swap.index("RB_GPUFlareCheckFrame();") < swap.index("DwPerfRenderEnd();")
 assert cmds.index("RB_GPUFlarePollMarker();") < cmds.index("cmd->commandId = RC_DRAW_BUFFER")
 assert execute.index("RB_GPUFlareInvalidateMarker();") < execute.index("case RC_DRAW_SURFS:")
+
+# The cached restore depends on these binding targets remaining private to Flares.
+private_targets = re.compile(
+    r"\b(?:GL_COPY_READ_BUFFER|GL_COPY_WRITE_BUFFER|GL_TRANSFORM_FEEDBACK_BUFFER|"
+    r"GL_RASTERIZER_DISCARD|GL_TEXTURE_BUFFER)\b"
+)
+for source in root.iterdir():
+    if source.suffix not in {".c", ".h", ".inc"} or source.name.startswith("tr_gpu_flare"):
+        continue
+    assert not private_targets.search(source.read_text(errors="replace")), source.name
+assert "depthUnit = GL_TEXTURE0 + NUM_TEXTURE_BUNDLES;" in batch
+assert "s_batchCacheValid = !depth && !tex2;" in batch
 
 stubs = r"""
 #include <assert.h>
@@ -49,9 +62,9 @@ static GLint available;
 static unsigned int counts[PRINT_ALL];
 static GLenum next_error;
 static qboolean repeat;
-static struct { int integer; const char *string; } ignore, mode, buffer;
+static struct { int integer; const char *string; } ignore, test_mode, buffer;
 #define r_ignoreGLErrors (&ignore)
-#define s_gpuFlareFrameErrors (&mode)
+#define s_gpuFlareFrameErrors (&test_mode)
 #define r_drawBuffer (&buffer)
 #define Q_stricmp strcmp
 #define QGL_VERSION_ATLEAST(major,minor) 1
@@ -144,7 +157,7 @@ int main(void)
 
     read_count = 0;
     ignore.integer = 1;
-    mode.integer = 3;
+    test_mode.integer = 3;
     buffer.string = "GL_BACK";
     assert(GF_BatchCheckMode() == GF_BATCH_STRICT);
     s_gfRecheckBatch = qfalse;
@@ -152,6 +165,8 @@ int main(void)
     assert(GF_BatchCheckMode() == GF_BATCH_STRICT);
     s_batchMarkerUnsupported = qfalse;
     qglGetQueryObjectiv = get_status;
+    assert(GF_BatchCheckMode() == GF_BATCH_AFTER_TIMESTAMP);
+    test_mode.integer = 4;
     assert(GF_BatchCheckMode() == GF_BATCH_AFTER_TIMESTAMP);
 
     s_batchPendingCheck = GF_BATCH_AFTER_TIMESTAMP;

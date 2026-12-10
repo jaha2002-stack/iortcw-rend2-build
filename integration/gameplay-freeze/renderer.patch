@@ -183,8 +183,38 @@ index c791789..a882e87 100644
  	tr.frameCount++;
  	tr.frameSceneNum = 0;
  
+diff --git a/SP/code/rend2/tr_dsa.c b/SP/code/rend2/tr_dsa.c
+index e43df0b..075a489 100644
+--- a/SP/code/rend2/tr_dsa.c
++++ b/SP/code/rend2/tr_dsa.c
+@@ -35,6 +35,13 @@ static struct
+ }
+ glDsaState;
+ 
++void GL_GetFlareBindings(GLint *program, GLint *drawFbo, GLint *active)
++{
++	*program = glDsaState.program;
++	*drawFbo = glDsaState.drawFramebuffer;
++	*active = glDsaState.texunit ? glDsaState.texunit : GL_TEXTURE0;
++}
++
+ void GL_BindNullTextures(void)
+ {
+ 	int i;
+diff --git a/SP/code/rend2/tr_dsa.h b/SP/code/rend2/tr_dsa.h
+index 9248a88..5429748 100644
+--- a/SP/code/rend2/tr_dsa.h
++++ b/SP/code/rend2/tr_dsa.h
+@@ -24,6 +24,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
+ #include "qgl.h"
+ 
+ void GL_BindNullTextures(void);
++void GL_GetFlareBindings(GLint *program, GLint *drawFbo, GLint *active);
+ int GL_BindMultiTexture(GLenum texunit, GLenum target, GLuint texture);
+ 
+ GLvoid APIENTRY GLDSA_BindMultiTextureEXT(GLenum texunit, GLenum target, GLuint texture);
 diff --git a/SP/code/rend2/tr_dw_perf.inc b/SP/code/rend2/tr_dw_perf.inc
-index 588b1c3..b4897c3 100644
+index 588b1c3..de0f2f8 100644
 --- a/SP/code/rend2/tr_dw_perf.inc
 +++ b/SP/code/rend2/tr_dw_perf.inc
 @@ -27,7 +27,14 @@ static const char *const dwPerfNames[] = {
@@ -199,7 +229,7 @@ index 588b1c3..b4897c3 100644
 +    "flare_collect", "flare_setup", "flare_visibility_loop",
 +    "flare_metadata", "flare_gl_error_query", "flare_gl_state_reads",
 +    "flare_surface", "flare_tess_upload", "flare_tess_orphan", "flare_gl_end_check",
-+    "flare_timestamp_mark", "flare_timestamp_poll"
++    "flare_timestamp_mark", "flare_timestamp_poll", "flare_copy_bindings"
  };
  
  static dwPerfFile_t dwRenderLog, dwGpuLog;
@@ -222,7 +252,7 @@ index 588b1c3..b4897c3 100644
      if (file == &dwRenderLog)
          DwPerfWrite(file, "\tglass_views\twater_views\tcommand_batches\tcommand_bytes_peak\tpoint_shadow_slots");
 +    if (file == &dwRenderLog)
-+        DwPerfWrite(file, "\tview_forward_x\tview_forward_y\tview_forward_z\tsun_gpu_mode\tsun_gpu_pending_views\tflare_deferred_batches\tflare_strict_rechecks\tflare_timestamp_pending\tflare_timestamp_ready\tflare_timestamp_skipped");
++        DwPerfWrite(file, "\tview_forward_x\tview_forward_y\tview_forward_z\tsun_gpu_mode\tsun_gpu_pending_views\tflare_deferred_batches\tflare_strict_rechecks\tflare_timestamp_pending\tflare_timestamp_ready\tflare_timestamp_skipped\tflare_cached_state_batches");
      DwPerfWrite(file, "\n");
      DwPerfFlush(file);
  }
@@ -278,12 +308,12 @@ index 588b1c3..b4897c3 100644
      DwPerfWrite(&dwRenderLog, "\t%u\t%u\t%d\t%d\t%d",
          dwCounts[DW_PERF_DRAW_GLASS], dwCounts[DW_PERF_DRAW_WATER],
          dwCommandBatchCount, dwCommandBytesPeak, tr.numPointShadowImages);
-+    DwPerfWrite(&dwRenderLog, "\t%.5f\t%.5f\t%.5f\t%d\t%u\t%u\t%u\t%u\t%u\t%u",
++    DwPerfWrite(&dwRenderLog, "\t%.5f\t%.5f\t%.5f\t%d\t%u\t%u\t%u\t%u\t%u\t%u\t%u",
 +        dwViewForward[0], dwViewForward[1], dwViewForward[2],
 +        r_dwSunRaysGpuQuery->integer, dwCounts[DW_PERF_SUN_QUERY_PENDING],
 +        dwCounts[DW_PERF_FLARE_DEFERRED_BATCH], dwCounts[DW_PERF_FLARE_STRICT_RECHECK],
 +        dwCounts[DW_PERF_FLARE_TIMESTAMP_PENDING], dwCounts[DW_PERF_FLARE_TIMESTAMP_READY],
-+        dwCounts[DW_PERF_FLARE_TIMESTAMP_SKIPPED]);
++        dwCounts[DW_PERF_FLARE_TIMESTAMP_SKIPPED], dwCounts[DW_PERF_FLARE_CACHED_STATE]);
      DwPerfWrite(&dwRenderLog, "\n");
      if (dwGpuCurrent) {
          dwGpuCurrent->pending = dwGpuCurrent->lastEnd >= 0;
@@ -318,10 +348,18 @@ index ebc985a..dbb0bdd 100644
  	extension = "GL_ARB_framebuffer_object";
  	glRefConfig.framebufferObject = qfalse;
 diff --git a/SP/code/rend2/tr_flares.c b/SP/code/rend2/tr_flares.c
-index 075f1e8..9ecf94b 100644
+index 075f1e8..2a188a4 100644
 --- a/SP/code/rend2/tr_flares.c
 +++ b/SP/code/rend2/tr_flares.c
-@@ -127,6 +127,9 @@ R_ClearFlares
+@@ -29,6 +29,7 @@ If you have questions concerning this license or the applicable additional terms
+ // tr_flares.c
+ 
+ #include "tr_local.h"
++#include "tr_dsa.h"
+ #ifdef USE_LOCAL_HEADERS
+ #include "SDL.h"
+ #else
+@@ -127,6 +128,9 @@ R_ClearFlares
  void R_ClearFlares( void ) {
  	int i;
  	s_gpuFlareMode=ri.Cvar_Get("r_flareGpuVisibility","0",CVAR_TEMP);
@@ -331,7 +369,7 @@ index 075f1e8..9ecf94b 100644
  	s_gfPressure=qfalse;
  	s_batchMode=-1; s_batchActive=qfalse;
  
-@@ -433,6 +436,7 @@ void RB_RenderFlare( flare_t *f ) {
+@@ -433,6 +437,7 @@ void RB_RenderFlare( flare_t *f ) {
  	float size;
  	vec3_t color;
  	int iColor[3];
@@ -339,7 +377,7 @@ index 075f1e8..9ecf94b 100644
  	float distance, intensity, factor;
  	byte fogFactors[3] = {255, 255, 255};
  
-@@ -554,7 +558,9 @@ void RB_RenderFlare( flare_t *f ) {
+@@ -554,7 +559,9 @@ void RB_RenderFlare( flare_t *f ) {
  		s_gfDraw=f; s_gfIntensity=intensity;
  		s_gfFog[0]=fogFactors[0]; s_gfFog[1]=fogFactors[1]; s_gfFog[2]=fogFactors[2];
  	}
@@ -349,7 +387,7 @@ index 075f1e8..9ecf94b 100644
  	s_gfDraw=NULL;
  }
  
-@@ -578,6 +584,7 @@ void RB_RenderFlares( void ) {
+@@ -578,6 +585,7 @@ void RB_RenderFlares( void ) {
  	flare_t     *f;
  	flare_t     **prev;
  	qboolean draw, gpu;
@@ -357,7 +395,7 @@ index 075f1e8..9ecf94b 100644
  	mat4_t    oldmodelview, oldprojection, matrix;
  
  	if ( !r_flares->integer ) {
-@@ -596,13 +603,18 @@ void RB_RenderFlares( void ) {
+@@ -596,13 +604,18 @@ void RB_RenderFlares( void ) {
  	backEnd.or = backEnd.viewParms.world;
  
  	// (SA) turned light flares back on.  must evaluate problem id had with this
@@ -377,7 +415,7 @@ index 075f1e8..9ecf94b 100644
  	draw = qfalse;
  	prev = &r_activeFlares;
  	while ( ( f = *prev ) != NULL ) {
-@@ -635,6 +647,7 @@ void RB_RenderFlares( void ) {
+@@ -635,6 +648,7 @@ void RB_RenderFlares( void ) {
  
  		prev = &f->next;
  	}
@@ -386,7 +424,7 @@ index 075f1e8..9ecf94b 100644
  	if ( !draw ) {
  		return;     // none visible
 diff --git a/SP/code/rend2/tr_gpu_flare.inc b/SP/code/rend2/tr_gpu_flare.inc
-index 03cfabe..20a0f61 100644
+index 03cfabe..b794cf3 100644
 --- a/SP/code/rend2/tr_gpu_flare.inc
 +++ b/SP/code/rend2/tr_gpu_flare.inc
 @@ -47,8 +47,13 @@ DW_GL(void, Uniform4fv, (GLint, GLsizei, const GLfloat *));
@@ -404,7 +442,7 @@ index 03cfabe..20a0f61 100644
  static GLuint s_gfProgram, s_gfVao, s_gfState, s_gfTexture, s_gfOut[3];
  static GLint s_gfUniform[13];
  static qboolean s_gfFailed, s_gfPressure, s_gfReportedFallback;
-@@ -91,23 +96,52 @@ static qboolean GF_Load(void)
+@@ -91,31 +96,60 @@ static qboolean GF_Load(void)
      LOAD(GetUniformLocation); LOAD(Uniform1i); LOAD(Uniform1f); LOAD(Uniform2i); LOAD(Uniform3fv); LOAD(Uniform4fv);
      LOAD(BeginTransformFeedback); LOAD(EndTransformFeedback); LOAD(DrawArrays);
  #undef LOAD
@@ -456,6 +494,7 @@ index 03cfabe..20a0f61 100644
      }
      return qfalse;
  }
+-static void GF_Restore(const gfGLState_t *g)
 +static qboolean GF_Errors(gfErrorCheck_t check)
 +{
 +    dwPerfScope_t perf = DwPerfBegin(DW_PERF_FLARE_GL_ERROR_QUERY, qfalse);
@@ -464,14 +503,28 @@ index 03cfabe..20a0f61 100644
 +    return ok;
 +}
 +
- static void GF_Restore(const gfGLState_t *g)
++static void GF_RestoreWithDepthUnit(const gfGLState_t *g, GLenum depthUnit)
  {
      int i;
-@@ -123,10 +157,12 @@ static void GF_Restore(const gfGLState_t *g)
+     for(i=0;i<3;i++) dw_BindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER,i,0);
+     dw_BindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER,g->tf);
+     dw_BindBuffer(GL_COPY_READ_BUFFER,g->copyRead);
+     dw_BindBuffer(GL_COPY_WRITE_BUFFER,g->copyWrite);
+-    dw_ActiveTexture(GL_TEXTURE0); dw_BindTexture(GL_TEXTURE_2D,g->tex0);
++    dw_ActiveTexture(depthUnit); dw_BindTexture(GL_TEXTURE_2D,g->tex0);
+     dw_ActiveTexture(GL_TEXTURE1); dw_BindTexture(GL_TEXTURE_BUFFER,g->tex1);
+     dw_ActiveTexture(g->active);
+     dw_BindFramebuffer(GL_DRAW_FRAMEBUFFER,g->drawFbo);
+@@ -123,10 +157,17 @@ static void GF_Restore(const gfGLState_t *g)
      dw_UseProgram(g->program);
      if(!g->discard) dw_Disable(GL_RASTERIZER_DISCARD);
  }
 -static qboolean GF_Save(gfGLState_t *g)
++static void GF_Restore(const gfGLState_t *g)
++{
++    GF_RestoreWithDepthUnit(g, GL_TEXTURE0);
++}
++
 +static qboolean GF_Save(gfGLState_t *g, qboolean checkErrors)
  {
      int i;
@@ -482,7 +535,7 @@ index 03cfabe..20a0f61 100644
      dw_GetIntegerv(GL_CURRENT_PROGRAM,&g->program);
      dw_GetIntegerv(GL_VERTEX_ARRAY_BINDING,&g->vao);
      dw_GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&g->drawFbo);
-@@ -136,12 +172,15 @@ static qboolean GF_Save(gfGLState_t *g)
+@@ -136,12 +177,15 @@ static qboolean GF_Save(gfGLState_t *g)
      dw_GetIntegerv(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING,&g->tf);
      g->discard=dw_IsEnabled(GL_RASTERIZER_DISCARD);
      for(i=0;i<3;i++) dw_GetIntegeri_v(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING,i,&g->tfIndex[i]);
@@ -500,7 +553,7 @@ index 03cfabe..20a0f61 100644
  }
  static void GF_BatchShutdown(void);
  void R_ShutdownGPUFlares(void)
-@@ -158,6 +197,8 @@ void R_ShutdownGPUFlares(void)
+@@ -158,6 +202,8 @@ void R_ShutdownGPUFlares(void)
      memset(s_gfOut,0,sizeof(s_gfOut));
      s_gfFailed=s_gfPressure=s_gfReportedFallback=qfalse;
      s_gfDraw=NULL;
@@ -509,7 +562,7 @@ index 03cfabe..20a0f61 100644
  }
  static qboolean GF_Init(void)
  {
-@@ -168,7 +209,7 @@ static qboolean GF_Init(void)
+@@ -168,7 +214,7 @@ static qboolean GF_Init(void)
      if(s_gfFailed) return qfalse;
      if(s_gfProgram) return qtrue;
      if(!GF_Load()) return qfalse;
@@ -518,7 +571,7 @@ index 03cfabe..20a0f61 100644
      sh=dw_CreateShader(GL_VERTEX_SHADER);
      dw_ShaderSource(sh,1,&s_gfSource,NULL); dw_CompileShader(sh);
      dw_GetShaderiv(sh,GL_COMPILE_STATUS,&ok);
-@@ -195,9 +236,9 @@ static qboolean GF_Init(void)
+@@ -195,9 +241,9 @@ static qboolean GF_Init(void)
      }
      dw_ActiveTexture(GL_TEXTURE1); dw_BindTexture(GL_TEXTURE_BUFFER,s_gfTexture);
      dw_TexBuffer(GL_TEXTURE_BUFFER,GL_RGBA32F,s_gfState);
@@ -530,7 +583,7 @@ index 03cfabe..20a0f61 100644
      DwPerfFlareEvent(DW_FLARE_INIT,1);
      ri.Printf(PRINT_ALL,"PERF-02B GPU Flare: GL 3.2 transform feedback ready\n");
      return qtrue;
-@@ -240,13 +281,13 @@ static qboolean GF_Test(flare_t *f)
+@@ -240,13 +286,13 @@ static qboolean GF_Test(flare_t *f)
  {
      gfGLState_t g; qboolean ok;
      dwPerfScope_t scope;
@@ -547,7 +600,7 @@ index 03cfabe..20a0f61 100644
      if(!ok) { GF_Fail("visibility dispatch"); return qfalse; }
      f->gpuHistory=qtrue; f->gpuReset=qfalse;
      f->drawIntensity=1.0f; /* actual fade is in the GPU buffer */
-@@ -298,6 +339,11 @@ fallback:
+@@ -298,6 +344,11 @@ fallback:
      if(!s_gfReportedFallback) { ri.Printf(PRINT_ALL,"PERF-02B: unsupported view/state; legacy fallback\n"); s_gfReportedFallback=qtrue; }
      return qfalse;
  }
@@ -559,7 +612,7 @@ index 03cfabe..20a0f61 100644
  /* Called only immediately after the original tess upload. No changes to any
   * existing material, stage, blending, or vertex shader. */
  void RB_GPUFlareUpload(unsigned int attribBits)
-@@ -314,7 +360,7 @@ void RB_GPUFlareUpload(unsigned int attribBits)
+@@ -314,7 +365,7 @@ void RB_GPUFlareUpload(unsigned int attribBits)
      if(s_gpuFlareMode && s_gpuFlareMode->integer==2) {
          if(GF_BatchUpload(f,attribBits)) return;
          GF_BatchError("batch vertex upload");
@@ -568,7 +621,7 @@ index 03cfabe..20a0f61 100644
          scope=DwPerfBegin(DW_PERF_GPU_FLARE_DRAW,qtrue);
          GF_Setup(f,1);
          dw_Uniform4fv(s_gfPosLoc,4,&tess.xyz[0][0]);
-@@ -329,8 +375,8 @@ void RB_GPUFlareUpload(unsigned int attribBits)
+@@ -329,8 +380,8 @@ void RB_GPUFlareUpload(unsigned int attribBits)
              dw_BindBuffer(GL_COPY_READ_BUFFER,s_gfOut[2]);
              dw_CopyBufferSubData(GL_COPY_READ_BUFFER,GL_COPY_WRITE_BUFFER,0,tess.vao->attribs[ATTR_INDEX_COLOR].offset,32);
          }
@@ -580,14 +633,15 @@ index 03cfabe..20a0f61 100644
      if(ok) { DwPerfFlareEvent(DW_FLARE_GPU_DRAW,1); return; }
      GF_Fail("vertex stream dispatch");
 diff --git a/SP/code/rend2/tr_gpu_flare_batch.inc b/SP/code/rend2/tr_gpu_flare_batch.inc
-index c5e9d8a..9c2f769 100644
+index c5e9d8a..f444cfc 100644
 --- a/SP/code/rend2/tr_gpu_flare_batch.inc
 +++ b/SP/code/rend2/tr_gpu_flare_batch.inc
-@@ -5,6 +5,13 @@ static GLuint s_batchMeta, s_batchMetaTex, s_batchPos, s_batchColor;
+@@ -5,6 +5,14 @@ static GLuint s_batchMeta, s_batchMetaTex, s_batchPos, s_batchColor;
  static GLint s_batchUniforms[6];
  static int s_batchIndex, s_batchMode=-1;
  static qboolean s_batchActive, s_batchFailed;
 +static qboolean s_batchDeferErrors;
++static qboolean s_batchCacheTested, s_batchCacheValid, s_batchUsesCache;
 +typedef enum { GF_BATCH_STRICT, GF_BATCH_AFTER_SWAP, GF_BATCH_AFTER_TIMESTAMP } gfBatchCheck_t;
 +static gfBatchCheck_t s_batchPendingCheck;
 +#define GF_MARKER_SLOTS 8
@@ -597,7 +651,7 @@ index c5e9d8a..9c2f769 100644
  static const char *const s_batchNames[]={"uState","uMeta","uDepth","uProjection","uTime","uFade"};
  static const GLchar *s_batchShader =
  #include "tr_gpu_flare_batch_shader.inc"
-@@ -18,8 +25,20 @@ static void GF_BatchError(const char *reason)
+@@ -18,8 +26,20 @@ static void GF_BatchError(const char *reason)
      s_batchFailed=qtrue;
      s_batchActive=qfalse;
  }
@@ -618,11 +672,12 @@ index c5e9d8a..9c2f769 100644
      if(s_batchProgram && dw_DeleteProgram) dw_DeleteProgram(s_batchProgram);
      if(dw_DeleteTextures) {
          dw_DeleteTextures(2,s_batchStateTex);
-@@ -37,7 +56,110 @@ static void GF_BatchShutdown(void)
+@@ -37,7 +57,112 @@ static void GF_BatchShutdown(void)
      s_batchIndex=0;
      s_batchMode=-1;
      s_batchActive=s_batchFailed=qfalse;
 +    s_batchDeferErrors = qfalse;
++    s_batchCacheTested = s_batchCacheValid = s_batchUsesCache = qfalse;
 +    s_batchPendingCheck = GF_BATCH_STRICT;
 +}
 +
@@ -716,11 +771,12 @@ index c5e9d8a..9c2f769 100644
 +
 +static gfBatchCheck_t GF_BatchCheckMode(void)
 +{
++    const int mode = s_gpuFlareFrameErrors->integer;
 +    if (!r_ignoreGLErrors->integer || s_gfRecheckBatch)
 +        return GF_BATCH_STRICT;
-+    if (s_gpuFlareFrameErrors->integer == 1)
++    if (mode == 1)
 +        return GF_BATCH_AFTER_SWAP;
-+    if (s_gpuFlareFrameErrors->integer == 3 && Q_stricmp(r_drawBuffer->string, "GL_FRONT") &&
++    if ((mode == 3 || mode == 4) && Q_stricmp(r_drawBuffer->string, "GL_FRONT") &&
 +        GF_BatchMarkerInit())
 +        return GF_BATCH_AFTER_TIMESTAMP;
 +    return GF_BATCH_STRICT;
@@ -729,7 +785,7 @@ index c5e9d8a..9c2f769 100644
  static void GF_BatchMode(int mode)
  {
      flare_t *f;
-@@ -52,6 +174,10 @@ static void GF_BatchMode(int mode)
+@@ -52,13 +177,62 @@ static void GF_BatchMode(int mode)
              f->fadeTime=backEnd.refdef.time-2000;
          }
      }
@@ -739,8 +795,62 @@ index c5e9d8a..9c2f769 100644
 +    }
      s_batchMode=mode;
  }
- static void GF_BatchRestore(const gfGLState_t *g, GLint tex2)
-@@ -70,7 +196,7 @@ static qboolean GF_BatchInit(void)
+-static void GF_BatchRestore(const gfGLState_t *g, GLint tex2)
++static void GF_BatchRestore(const gfGLState_t *g, GLint tex2, GLenum depthUnit)
+ {
+     dw_ActiveTexture(GL_TEXTURE2);
+     dw_BindTexture(GL_TEXTURE_BUFFER,tex2);
+-    GF_Restore(g);
++    GF_RestoreWithDepthUnit(g, depthUnit);
++}
++
++static void GF_BatchCachedState(gfGLState_t *g)
++{
++    memset(g, 0, sizeof(*g));
++    GL_GetFlareBindings(&g->program, &g->drawFbo, &g->active);
++    g->vao = glState.currentVao ? glState.currentVao->vao : 0;
++}
++
++static qboolean GF_BatchValidateCache(void)
++{
++    const GLenum depthUnit = GL_TEXTURE0 + NUM_TEXTURE_BUNDLES;
++    gfGLState_t driver, cached;
++    GLint units, depth = 0, tex2 = 0;
++    if (s_batchCacheTested)
++        return s_batchCacheValid;
++    s_batchCacheTested = qtrue;
++    if (!glRefConfig.vertexArrayObject)
++        return qfalse;
++    if (!GF_Save(&driver, qtrue)) {
++        GF_BatchError("initial cached state check");
++        return qfalse;
++    }
++    GF_BatchCachedState(&cached);
++    if (driver.program != cached.program || driver.drawFbo != cached.drawFbo ||
++        driver.active != cached.active || driver.vao != cached.vao ||
++        driver.copyRead || driver.copyWrite || driver.tf || driver.tex1)
++        return qfalse;
++
++    dw_GetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &units);
++    if (units <= NUM_TEXTURE_BUNDLES)
++        return qfalse;
++    // Depth uses a slot outside the renderer's material bindings. Buffer textures
++    // and the copy/transform-feedback targets are used only by GPU flares.
++    dw_ActiveTexture(depthUnit);
++    dw_GetIntegerv(GL_TEXTURE_BINDING_2D, &depth);
++    dw_ActiveTexture(GL_TEXTURE2);
++    dw_GetIntegerv(GL_TEXTURE_BINDING_BUFFER, &tex2);
++    dw_ActiveTexture(driver.active);
++    if (!GF_Errors(GF_ERRORS_CURRENT)) {
++        GF_BatchError("cached texture state check");
++        return qfalse;
++    }
++    s_batchCacheValid = !depth && !tex2;
++    return s_batchCacheValid;
+ }
+ static qboolean GF_BatchInit(void)
+ {
+@@ -70,7 +244,7 @@ static qboolean GF_BatchInit(void)
      float zero[MAX_FLARES*16]={0};
      if(s_batchFailed) return qfalse;
      if(s_batchProgram) return qtrue;
@@ -749,24 +859,35 @@ index c5e9d8a..9c2f769 100644
      dw_GetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS,&units);
      if(units<3) { GF_Restore(&g); GF_BatchError("vertex texture units"); return qfalse; }
      dw_ActiveTexture(GL_TEXTURE2); dw_GetIntegerv(GL_TEXTURE_BINDING_BUFFER,&tex2);
-@@ -109,9 +235,9 @@ static qboolean GF_BatchInit(void)
+@@ -109,14 +283,14 @@ static qboolean GF_BatchInit(void)
      dw_BufferData(GL_COPY_WRITE_BUFFER,MAX_FLARES*64,NULL,GL_DYNAMIC_COPY);
      dw_BindBuffer(GL_COPY_WRITE_BUFFER,s_batchColor);
      dw_BufferData(GL_COPY_WRITE_BUFFER,MAX_FLARES*32,NULL,GL_DYNAMIC_COPY);
 -    if(!GF_Errors(qfalse)) goto fail;
-+    if(!GF_Errors(GF_ERRORS_CURRENT)) goto fail;
-     GF_BatchRestore(&g,tex2);
+-    GF_BatchRestore(&g,tex2);
 -    if(!GF_Errors(qfalse)) { GF_BatchError("init restore"); return qfalse; }
++    if(!GF_Errors(GF_ERRORS_CURRENT)) goto fail;
++    GF_BatchRestore(&g,tex2,GL_TEXTURE0);
 +    if(!GF_Errors(GF_ERRORS_CURRENT)) { GF_BatchError("init restore"); return qfalse; }
      DwPerfFlareEvent(DW_FLARE_INIT,1);
      return qtrue;
  fail:
-@@ -134,9 +260,11 @@ static qboolean GF_BatchPrepare(void)
+     if(sh) dw_DeleteShader(sh);
+-    GF_BatchRestore(&g,tex2);
++    GF_BatchRestore(&g,tex2,GL_TEXTURE0);
+     GF_BatchError("shader/resource initialization");
+     return qfalse;
+ }
+@@ -131,12 +305,15 @@ static qboolean GF_BatchPrepare(void)
+     int savedNum=tess.numVertexes, savedFog=tess.fogNum;
+     int count=0, i, slot, next;
+     GLint tex2=0;
++    GLenum depthUnit = GL_TEXTURE0;
      flare_t *f;
      gfGLState_t g;
      dwPerfScope_t scope;
 -    qboolean ok;
-+    qboolean ok, deferErrors;
++    qboolean ok, deferErrors, useCache;
 +    gfBatchCheck_t check;
      s_batchActive=qfalse;
      if(s_batchFailed || !GF_BatchInit()) return qfalse;
@@ -774,7 +895,7 @@ index c5e9d8a..9c2f769 100644
      memcpy(savedXYZ,tess.xyz[0],sizeof(savedXYZ));
      for(i=0;i<4;i++) { z[i]=tess.xyz[i][2]; ww[i]=tess.xyz[i][3]; }
      for(f=r_activeFlares;f;f=f->next) {
-@@ -178,8 +306,17 @@ static qboolean GF_BatchPrepare(void)
+@@ -178,10 +355,32 @@ static qboolean GF_BatchPrepare(void)
      }
      tess.numVertexes=savedNum; tess.fogNum=savedFog;
      memcpy(tess.xyz[0],savedXYZ,sizeof(savedXYZ));
@@ -789,39 +910,85 @@ index c5e9d8a..9c2f769 100644
 +    }
 +    if (deferErrors)
 +        s_batchPendingCheck = check;
-+    if(!GF_Save(&g, !deferErrors)) { GF_BatchError("batch state"); return qfalse; }
++    useCache = check == GF_BATCH_AFTER_TIMESTAMP && s_gpuFlareFrameErrors->integer == 4 &&
++        GF_BatchValidateCache();
++    if (s_batchFailed)
++        return qfalse;
++    if (useCache) {
++        GF_BatchCachedState(&g);
++        depthUnit = GL_TEXTURE0 + NUM_TEXTURE_BUNDLES;
++    } else if (!GF_Save(&g, !deferErrors)) {
++        GF_BatchError("batch state");
++        return qfalse;
++    }
      scope=DwPerfBegin(DW_PERF_GPU_FLARE_TEST,qtrue);
-     dw_ActiveTexture(GL_TEXTURE2); dw_GetIntegerv(GL_TEXTURE_BINDING_BUFFER,&tex2);
+-    dw_ActiveTexture(GL_TEXTURE2); dw_GetIntegerv(GL_TEXTURE_BINDING_BUFFER,&tex2);
++    if (!useCache) {
++        dw_ActiveTexture(GL_TEXTURE2);
++        dw_GetIntegerv(GL_TEXTURE_BINDING_BUFFER, &tex2);
++    }
      next=1-s_batchIndex;
-@@ -205,13 +342,16 @@ static qboolean GF_BatchPrepare(void)
+     projection[0]=backEnd.viewParms.projectionMatrix[14];
+     projection[1]=backEnd.viewParms.projectionMatrix[11];
+@@ -189,14 +388,14 @@ static qboolean GF_BatchPrepare(void)
+     dw_BindFramebuffer(GL_DRAW_FRAMEBUFFER,0);
+     dw_BindVertexArray(s_gfVao);
+     dw_UseProgram(s_batchProgram);
+-    dw_ActiveTexture(GL_TEXTURE0); dw_BindTexture(GL_TEXTURE_2D,tr.renderDepthImage->texnum);
++    dw_ActiveTexture(depthUnit); dw_BindTexture(GL_TEXTURE_2D,tr.renderDepthImage->texnum);
+     dw_ActiveTexture(GL_TEXTURE1); dw_BindTexture(GL_TEXTURE_BUFFER,s_batchStateTex[s_batchIndex]);
+     dw_ActiveTexture(GL_TEXTURE2); dw_BindTexture(GL_TEXTURE_BUFFER,s_batchMetaTex);
+     dw_BindBuffer(GL_COPY_WRITE_BUFFER,s_batchMeta);
+     dw_BufferData(GL_COPY_WRITE_BUFFER,sizeof(meta),meta,GL_STREAM_DRAW);
+     dw_Uniform1i(s_batchUniforms[0],1);
+     dw_Uniform1i(s_batchUniforms[1],2);
+-    dw_Uniform1i(s_batchUniforms[2],0);
++    dw_Uniform1i(s_batchUniforms[2],depthUnit - GL_TEXTURE0);
+     dw_Uniform3fv(s_batchUniforms[3],1,projection);
+     dw_Uniform1i(s_batchUniforms[4],backEnd.refdef.time);
+     dw_Uniform1f(s_batchUniforms[5],r_flareFade->value);
+@@ -205,13 +404,19 @@ static qboolean GF_BatchPrepare(void)
      dw_BindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER,2,s_batchColor);
      dw_Enable(GL_RASTERIZER_DISCARD);
      GF_Dispatch(MAX_FLARES*4);
 -    ok=GF_Errors(qfalse);
-+    ok = deferErrors || GF_Errors(GF_ERRORS_CURRENT);
-     GF_BatchRestore(&g,tex2);
+-    GF_BatchRestore(&g,tex2);
 -    ok=GF_Errors(qfalse)&&ok;
++    ok = deferErrors || GF_Errors(GF_ERRORS_CURRENT);
++    GF_BatchRestore(&g,tex2,depthUnit);
 +    ok = (deferErrors || GF_Errors(GF_ERRORS_CURRENT)) && ok;
      DwPerfEnd(scope);
      if(!ok) { GF_BatchError("batch dispatch"); return qfalse; }
      s_batchIndex=next;
      s_batchActive=qtrue;
 +    s_batchDeferErrors = deferErrors;
++    s_batchUsesCache = useCache;
++    if (useCache)
++        DwPerfCount(DW_PERF_FLARE_CACHED_STATE);
 +    if (deferErrors)
 +        DwPerfCount(DW_PERF_FLARE_DEFERRED_BATCH);
      DwPerfFlareEvent(DW_FLARE_BATCH_DISPATCH,1);
      DwPerfFlareEvent(DW_FLARE_BATCH_VERTICES,MAX_FLARES*4);
      DwPerfFlareEvent(DW_FLARE_GPU_TEST,count);
-@@ -223,7 +363,7 @@ static qboolean GF_BatchUpload(flare_t *f,unsigned int attribBits)
+@@ -223,10 +428,14 @@ static qboolean GF_BatchUpload(flare_t *f,unsigned int attribBits)
      int slot=(int)(f-r_flareStructs);
      qboolean ok;
      dwPerfScope_t scope;
 -    if(!s_batchActive || s_batchFailed || !GF_Errors(qtrue)) return qfalse;
 +    if(!s_batchActive || s_batchFailed || (!s_batchDeferErrors && !GF_Errors(GF_ERRORS_PRIOR))) return qfalse;
      scope=DwPerfBegin(DW_PERF_GPU_FLARE_DRAW,qtrue);
-     dw_GetIntegerv(GL_COPY_READ_BUFFER_BINDING,&rd);
-     dw_GetIntegerv(GL_COPY_WRITE_BUFFER_BINDING,&wr);
-@@ -236,7 +376,7 @@ static qboolean GF_BatchUpload(flare_t *f,unsigned int attribBits)
+-    dw_GetIntegerv(GL_COPY_READ_BUFFER_BINDING,&rd);
+-    dw_GetIntegerv(GL_COPY_WRITE_BUFFER_BINDING,&wr);
++    if (!s_batchUsesCache) {
++        dwPerfScope_t bindings = DwPerfBegin(DW_PERF_FLARE_COPY_BINDINGS, qfalse);
++        dw_GetIntegerv(GL_COPY_READ_BUFFER_BINDING,&rd);
++        dw_GetIntegerv(GL_COPY_WRITE_BUFFER_BINDING,&wr);
++        DwPerfEnd(bindings);
++    }
+     dw_BindBuffer(GL_COPY_WRITE_BUFFER,tess.vao->vertexesVBO);
+     dw_BindBuffer(GL_COPY_READ_BUFFER,s_batchPos);
+     dw_CopyBufferSubData(GL_COPY_READ_BUFFER,GL_COPY_WRITE_BUFFER,slot*64,tess.vao->attribs[ATTR_INDEX_POSITION].offset,64);
+@@ -236,7 +445,7 @@ static qboolean GF_BatchUpload(flare_t *f,unsigned int attribBits)
      }
      dw_BindBuffer(GL_COPY_READ_BUFFER,rd);
      dw_BindBuffer(GL_COPY_WRITE_BUFFER,wr);
@@ -851,7 +1018,7 @@ index 2a26216..440a140 100644
  	r_volumetricSun = ri.Cvar_Get( "r_volumetricSun", "1", CVAR_ARCHIVE | CVAR_LATCH );
  	r_volumetricSunStrength = ri.Cvar_Get( "r_volumetricSunStrength", "0.72", CVAR_ARCHIVE );
 diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
-index c69cf47..e6109bf 100644
+index c69cf47..b6d1db9 100644
 --- a/SP/code/rend2/tr_local.h
 +++ b/SP/code/rend2/tr_local.h
 @@ -44,6 +44,7 @@ QGL_1_3_PROCS;
@@ -883,7 +1050,7 @@ index c69cf47..e6109bf 100644
  
  void RB_AddFlare( void *surface, int fogNum, vec3_t point, vec3_t color, float scale, vec3_t normal, int id, int flags ); // TTimo updated prototype
  void RB_AddDlightFlares( void );
-@@ -3406,8 +3413,18 @@ typedef enum {
+@@ -3406,8 +3413,20 @@ typedef enum {
      DW_PERF_FRONT_GLASS, DW_PERF_FRONT_WATER, DW_PERF_DRAW_GLASS, DW_PERF_DRAW_WATER,
      DW_PERF_GLASS_RESOLVE, DW_PERF_WATER_CAPTURE, DW_PERF_SUN_QUERY, DW_PERF_POINT_POOL_GROW,
      DW_PERF_FRONT_STATIC_LIGHTS, DW_PERF_FRONT_FIXTURE_RULES, DW_PERF_DEPTH_PREPASS,
@@ -894,11 +1061,13 @@ index c69cf47..e6109bf 100644
 +    DW_PERF_FLARE_METADATA, DW_PERF_FLARE_GL_ERROR_QUERY, DW_PERF_FLARE_GL_STATE_READS,
 +    DW_PERF_FLARE_SURFACE, DW_PERF_FLARE_TESS_UPLOAD, DW_PERF_FLARE_TESS_ORPHAN,
 +    DW_PERF_FLARE_GL_END_CHECK, DW_PERF_FLARE_TIMESTAMP_MARK, DW_PERF_FLARE_TIMESTAMP_POLL,
++    DW_PERF_FLARE_COPY_BINDINGS,
      DW_PERF_COUNT, DW_PERF_DROP, DW_PERF_LOCAL_PASS, DW_PERF_FIRE_PASS,
 -    DW_PERF_CACHE_HIT, DW_PERF_CACHE_LATE_HIT, DW_PERF_CACHE_CAPTURE, DW_PERF_COUNTERS
 +    DW_PERF_CACHE_HIT, DW_PERF_CACHE_LATE_HIT, DW_PERF_CACHE_CAPTURE,
 +    DW_PERF_SUN_QUERY_PENDING, DW_PERF_FLARE_DEFERRED_BATCH, DW_PERF_FLARE_STRICT_RECHECK,
 +    DW_PERF_FLARE_TIMESTAMP_PENDING, DW_PERF_FLARE_TIMESTAMP_READY, DW_PERF_FLARE_TIMESTAMP_SKIPPED,
++    DW_PERF_FLARE_CACHED_STATE,
 +    DW_PERF_COUNTERS
  } dwPerfStage_t;
  
