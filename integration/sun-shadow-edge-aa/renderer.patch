@@ -1,0 +1,171 @@
+diff --git a/SP/code/rend2/tr_backend.c b/SP/code/rend2/tr_backend.c
+index 5d98415..e4e9f0e 100644
+--- a/SP/code/rend2/tr_backend.c
++++ b/SP/code/rend2/tr_backend.c
+@@ -2492,6 +2492,8 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 
+ 			if (r_sunlightMode->integer && backEnd.viewParms.flags & VPF_USESUNLIGHT)
+ 			{
++				qboolean linearSunMask = r_dwSunShadowEdgeAA->integer == 1;
++				qboolean useCascades = r_shadowCascadeZFar->integer != 0;
+ 				vec4_t quadVerts[4];
+ 				vec2_t texCoords[4];
+ 				vec4_t box;
+@@ -2534,7 +2536,7 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 
+ 				GL_BindToTMU(tr.renderDepthImage, TB_COLORMAP);
+ 
+-				if (r_shadowCascadeZFar->integer != 0)
++				if (useCascades)
+ 				{
+ 					GL_BindToTMU(tr.sunShadowDepthImage[0], TB_SHADOWMAP);
+ 					GL_BindToTMU(tr.sunShadowDepthImage[1], TB_SHADOWMAP2);
+@@ -2570,7 +2572,11 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 					GLSL_SetUniformVec4(&tr.shadowmaskShader, UNIFORM_VIEWINFO, viewInfo);
+ 				}
+ 
+-				RB_InstantQuad2(quadVerts, texCoords); //, color, shaderProgram, invTexRes);
++				if (linearSunMask)
++					FBO_BindSunMaskSampler(qtrue, useCascades);
++				RB_InstantQuad2(quadVerts, texCoords);
++				if (linearSunMask)
++					FBO_BindSunMaskSampler(qfalse, useCascades);
+ 
+ 				if (r_shadowBlur->integer)
+ 				{
+diff --git a/SP/code/rend2/tr_fbo.c b/SP/code/rend2/tr_fbo.c
+index 92e0a28..752d603 100644
+--- a/SP/code/rend2/tr_fbo.c
++++ b/SP/code/rend2/tr_fbo.c
+@@ -35,6 +35,52 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+ #define GL_SAMPLE_SHADING_ARB 0x8C36
+ #endif
+ 
++static GLuint s_sunMaskSampler;
++static PFNGLBINDSAMPLERPROC s_bindSunMaskSampler;
++static PFNGLDELETESAMPLERSPROC s_deleteSunMaskSampler;
++
++static void FBO_InitSunMaskSampler(void)
++{
++	PFNGLGENSAMPLERSPROC genSamplers;
++	PFNGLSAMPLERPARAMETERIPROC samplerParameteri;
++
++	if (!QGL_VERSION_ATLEAST(3, 3) && !SDL_GL_ExtensionSupported("GL_ARB_sampler_objects"))
++		return;
++
++	genSamplers = (PFNGLGENSAMPLERSPROC)SDL_GL_GetProcAddress("glGenSamplers");
++	samplerParameteri = (PFNGLSAMPLERPARAMETERIPROC)SDL_GL_GetProcAddress("glSamplerParameteri");
++	s_bindSunMaskSampler = (PFNGLBINDSAMPLERPROC)SDL_GL_GetProcAddress("glBindSampler");
++	s_deleteSunMaskSampler = (PFNGLDELETESAMPLERSPROC)SDL_GL_GetProcAddress("glDeleteSamplers");
++	if (!genSamplers || !samplerParameteri || !s_bindSunMaskSampler || !s_deleteSunMaskSampler)
++		return;
++
++	genSamplers(1, &s_sunMaskSampler);
++	if (!s_sunMaskSampler)
++		return;
++	samplerParameteri(s_sunMaskSampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++	samplerParameteri(s_sunMaskSampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++	samplerParameteri(s_sunMaskSampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++	samplerParameteri(s_sunMaskSampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++	samplerParameteri(s_sunMaskSampler, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_R_TO_TEXTURE);
++	samplerParameteri(s_sunMaskSampler, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
++}
++
++void FBO_BindSunMaskSampler(qboolean enable, qboolean useCascades)
++{
++	GLuint sampler = enable ? s_sunMaskSampler : 0;
++	if (!s_sunMaskSampler)
++		return;
++
++	// Override comparison filtering only while drawing the opaque sun mask.
++	s_bindSunMaskSampler(TB_SHADOWMAP, sampler);
++	if (useCascades)
++	{
++		s_bindSunMaskSampler(TB_SHADOWMAP2, sampler);
++		s_bindSunMaskSampler(TB_SHADOWMAP3, sampler);
++		s_bindSunMaskSampler(TB_SHADOWMAP4, sampler);
++	}
++}
++
+ /* DARKWOLF_HDR_MSAA_SELECTIVE_SAMPLE_SHADING_PRODUCTION_INTEGRATION */
+ typedef void (APIENTRYP hdrMsaaMinSampleShadingProc_t)(GLfloat value);
+ 
+@@ -562,6 +608,8 @@ void FBO_Init(void)
+ 		tr.screenShadowFbo = FBO_Create("_screenshadow", tr.screenShadowImage->width, tr.screenShadowImage->height);
+ 		FBO_AttachImage(tr.screenShadowFbo, tr.screenShadowImage, GL_COLOR_ATTACHMENT0, 0);
+ 		R_CheckFBO(tr.screenShadowFbo);
++		FBO_InitSunMaskSampler();
++		ri.Printf(PRINT_ALL, "DW_SUN_SHADOW_EDGE_AA hardwarePCF=%d\n", s_sunMaskSampler != 0);
+ 	}
+ 
+ 	if (tr.textureScratchImage[0])
+@@ -781,6 +829,11 @@ void FBO_Shutdown(void)
+ 		return;
+ 
+ 	FBO_Bind(NULL);
++	if (s_sunMaskSampler)
++	{
++		s_deleteSunMaskSampler(1, &s_sunMaskSampler);
++		s_sunMaskSampler = 0;
++	}
+ 	if (tr.volumetricCoverageDepthTexture)
+ 		qglDeleteTextures(1, &tr.volumetricCoverageDepthTexture);
+ 	tr.volumetricCoverageDepthTexture = 0;
+diff --git a/SP/code/rend2/tr_fbo.h b/SP/code/rend2/tr_fbo.h
+index 2a2f2de..553f002 100644
+--- a/SP/code/rend2/tr_fbo.h
++++ b/SP/code/rend2/tr_fbo.h
+@@ -56,6 +56,7 @@ void FBO_AttachImage(FBO_t *fbo, image_t *image, GLenum attachment, GLuint cubem
+ void FBO_AttachImageLevel(FBO_t *fbo, image_t *image, GLenum attachment, GLuint cubemapside, GLint mipLevel);
+ void FBO_Bind(FBO_t *fbo);
+ void FBO_HDRMSAAUpdateSelectiveSampleShading(unsigned long stateBits);
++void FBO_BindSunMaskSampler(qboolean enable, qboolean useCascades);
+ void FBO_Init(void);
+ void FBO_Shutdown(void);
+ 
+diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+index b10d9e2..bad3b01 100644
+--- a/SP/code/rend2/tr_init.c
++++ b/SP/code/rend2/tr_init.c
+@@ -482,6 +482,7 @@ cvar_t *r_volumetricLocalSpotUpscale;
+ cvar_t *r_volumetricLocalSpotDepthReject;
+ cvar_t  *r_sunShadows;
+ cvar_t  *r_shadowFilter;
++cvar_t  *r_dwSunShadowEdgeAA;
+ cvar_t  *r_shadowBlur;
+ cvar_t  *r_shadowMapSize;
+ cvar_t  *r_shadowCascadeZNear;
+@@ -2264,6 +2265,8 @@ void R_Register( void ) {
+ 	r_sunShadows = ri.Cvar_Get( "r_sunShadows", "1", CVAR_ARCHIVE | CVAR_LATCH );
+ 	// REND2_SUN_BRANCH_PREFERRED_SHADOWFILTER4: SUN-3C2 Filter 4 is the accepted preferred sunlight branch default.
+ 	r_shadowFilter = ri.Cvar_Get( "r_shadowFilter", "4", CVAR_ARCHIVE | CVAR_LATCH );
++	r_dwSunShadowEdgeAA = ri.Cvar_Get("r_dwSunShadowEdgeAA", "1", CVAR_TEMP);
++	ri.Cvar_CheckRange(r_dwSunShadowEdgeAA, 0, 2, qtrue);
+ 	r_shadowBlur = ri.Cvar_Get("r_shadowBlur", "0", CVAR_ARCHIVE | CVAR_LATCH);
+ 	r_shadowMapSize = ri.Cvar_Get("r_shadowMapSize", "1024", CVAR_ARCHIVE | CVAR_LATCH);
+ 	r_shadowCascadeZNear = ri.Cvar_Get( "r_shadowCascadeZNear", "8", CVAR_ARCHIVE | CVAR_LATCH );
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index ae4ef40..6f34479 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -2748,6 +2748,7 @@ extern cvar_t *r_volumetricLocalSpotUpscale;
+ extern cvar_t *r_volumetricLocalSpotDepthReject;
+ extern  cvar_t  *r_sunShadows;
+ extern  cvar_t  *r_shadowFilter;
++extern  cvar_t  *r_dwSunShadowEdgeAA;
+ extern  cvar_t  *r_shadowBlur;
+ extern  cvar_t  *r_shadowMapSize;
+ extern  cvar_t  *r_shadowCascadeZNear;
+diff --git a/SP/code/rend2/tr_shade.c b/SP/code/rend2/tr_shade.c
+index d3c3052..83be239 100644
+--- a/SP/code/rend2/tr_shade.c
++++ b/SP/code/rend2/tr_shade.c
+@@ -2425,7 +2425,7 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
+ 			{
+ 				// FIXME: screenShadowImage is NULL if no framebuffers
+ 				if (tr.screenShadowImage)
+-					GL_BindToTMU(tr.screenShadowImage, TB_SHADOWMAP);
++					GL_BindToTMU(r_dwSunShadowEdgeAA->integer == 2 ? tr.whiteImage : tr.screenShadowImage, TB_SHADOWMAP);
+ 				GLSL_SetUniformVec3(sp, UNIFORM_PRIMARYLIGHTAMBIENT, backEnd.refdef.sunAmbCol);
+ 				if (r_pbr->integer)
+ 				{
