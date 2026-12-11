@@ -25,7 +25,7 @@ CHANGED = {f'SP/code/rend2/{name}' for name in (
     'tr_local.h', 'tr_postprocess.c', 'tr_flares.c', 'tr_gpu_flare.inc',
     'tr_gpu_flare_batch.inc', 'tr_vbo.c', 'tr_cmds.c', 'tr_dsa.c', 'tr_dsa.h', 'tr_fbo.c', 'tr_main.c',
 )}
-ZIP_NAME = 'DarkWolf_Rend2_World_Shadow_Direct_Test_Win64'
+ZIP_NAME = 'DarkWolf_Rend2_Point_Shadow_Direct_Test_Win64'
 
 base_zip = Path('incoming/base.zip')
 assert digest(base_zip.read_bytes()) == BASE_ZIP
@@ -57,6 +57,7 @@ assert all(marker in renderer for marker in (
     b'r_dwSunRaysGpuQuery', b'sun_query_poll', b'sun_gpu_pending_views', b'world_color',
     b'flare_gl_error_query', b'flare_gl_state_reads', b'flare_tess_orphan', b'flare_gl_end_check', b'flare_timestamp_poll', b'flare_cached_state_batches', b'flare_copy_bindings', b'r_dwFlareFrameErrors',
     b'r_dwWorldDirectCapture', b'world_shadow_attach', b'world_shadow_copied_faces',
+    b'r_dwPointDirectCapture', b'point_shadow_direct_faces', b'swap_resolve', b'postfx_store',
     b'r_dwWorldCutoutAA', b'r_dwGlassPlanes', b'r_dwWaterReflectStable', b'r_flareGpuVisibility',
 ))
 assert all(marker in engine for marker in (b'DARKWOLF_PERF_DIR', b'engine.tsv', b'command_exec_ms'))
@@ -81,19 +82,20 @@ results['docs/BASE_PERFORMANCE_INTERIM_README_RU.md'] = results.pop('README_RU.m
 results.update(runtime)
 results[DIAGNOSTIC_EXE] = engine
 for name in ('README_RU.md', 'DarkWolf_Freeze.ps1',
-             'RUN_DARKWOLF_WORLD_SHADOW_DIRECT.bat', 'RUN_DARKWOLF_WORLD_SHADOW_CONTROL.bat',):
+             'RUN_DARKWOLF_POINT_SHADOW_DIRECT.bat', 'RUN_DARKWOLF_POINT_SHADOW_CONTROL.bat',):
     results[name] = (DOCS / name).read_bytes()
 results['PERFORMANCE_TEST_MANIFEST.json'] = (json.dumps({
-    'status': 'WORLD_SHADOW_DIRECT_TEST',
+    'status': 'POINT_SHADOW_DIRECT_TEST',
     'base_run': BASE_RUN,
     'base_commit': BASE_COMMIT,
     'base_runtime_zip_sha256': BASE_ZIP,
     'base_source_index_sha256': BASE_INDEX,
     'test_run': int(os.environ['GITHUB_RUN_ID']),
     'test_commit': os.environ['GITHUB_SHA'],
-    'previous_test_run': 48464848345,
-    'diagnostic_settings': {'r_dwSunRaysGpuQuery': 1, 'r_flareGpuVisibility': 2, 'r_dwFlareFrameErrors': 4},
-    'r_dwWorldDirectCapture_modes': {'control': 0, 'direct': 1},
+    'previous_test_run': 48468339556,
+    'gpu_timestamp_profiling': False,
+    'diagnostic_settings': {'r_dwSunRaysGpuQuery': 1, 'r_flareGpuVisibility': 2, 'r_dwFlareFrameErrors': 4, 'r_dwWorldDirectCapture': 1},
+    'r_dwPointDirectCapture_modes': {'control': 0, 'direct': 1},
     'patch_sha256': digest((DOCS / 'renderer.patch').read_bytes()),
     'source_paths_changed': sorted(CHANGED),
     'replaced_runtime_file': RENDERER,
