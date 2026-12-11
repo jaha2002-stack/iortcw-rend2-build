@@ -1,0 +1,95 @@
+name: DarkWolf Rend2 Frame Pacing Interim Clean Production
+
+on:
+  push:
+    branches: [release/dw-frame-pacing-interim-clean-20261211]
+    paths:
+      - '.github/workflows/DW_FRAME_PACING_INTERIM_CLEAN_PRODUCTION.yml'
+      - 'integration/frame-pacing-interim-production/**'
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify successful Production and accepted test runs
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48264320995" | jq -e '
+            .status == "completed" and .conclusion == "success" and
+            .head_sha == "8b5228385edb8ceec4be75baec522c1c3d695ccb"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48704498015" | jq -e '
+            .status == "completed" and .conclusion == "success" and
+            .head_sha == "53dcd935c368b92833ec8095d13415ad985db777"'
+          mkdir incoming source
+          gh release download darkwolf-performance-interim-clean-production-20261209 \
+            -R "$GITHUB_REPOSITORY" -p '*Clean_Production_Win64.zip' -p '*Exact_Source.tar.gz' -D incoming
+          gh release download dw-point-shadow-direct-test-20261211 \
+            -R "$GITHUB_REPOSITORY" -p 'DarkWolf_Rend2_Point_Shadow_Direct_Test_Win64.zip' -D incoming
+          mv incoming/*Clean_Production_Win64.zip incoming/base.zip
+          mv incoming/*Exact_Source.tar.gz incoming/source.tar.gz
+          mv incoming/*Point_Shadow_Direct_Test_Win64.zip incoming/test.zip
+          cat <<'SUMS' | sha256sum -c
+          01d1a4395741a69c8d47536a934fec96200a06451e23cdb11536d0b43f3a3a05  incoming/base.zip
+          bc073be04db1564be5d6df857cadc6cd2d81fe5b068ed8f4ff741fb85dda8834  incoming/source.tar.gz
+          5b209418964c3b55684e44bcb4249354eae7861738624538d639eeb9952415c8  incoming/test.zip
+          1f4c2b85cbeffe315a216d6d978e611f84b12c04a494ce2cddc3b8bdbb084f54  integration/gameplay-freeze/renderer.patch
+          SUMS
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+          git -C source init -q
+          git -C source apply --whitespace=error-all "$PWD/integration/gameplay-freeze/renderer.patch"
+      - name: Verify renderer behavior and package the accepted binaries
+        run: |
+          python3 -B integration/gameplay-freeze/check-sun-query.py source
+          python3 -B integration/gameplay-freeze/check-flare-errors.py source
+          python3 -B integration/performance-december/check-shadow-pool.py source
+          python3 -B integration/performance-december/check-fixture-bsp.py source
+          python3 -B integration/performance-december/check-light-registry.py source
+          python3 -B integration/forcesun-transition/check.py source
+          python3 -B integration/frame-pacing-interim-production/package.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Frame_Pacing_Interim_Clean_Production
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+
+  release:
+    needs: package
+    if: github.repository == 'jaha2002-stack/iortcw-rend2-build' && github.ref == 'refs/heads/release/dw-frame-pacing-interim-clean-20261211'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: darkwolf-frame-pacing-interim-clean-production-20261211
+    steps:
+      - name: Publish the verified Clean Production archives
+        run: |
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" \
+            -n DarkWolf_Rend2_Frame_Pacing_Interim_Clean_Production -D dist
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name==$tag) | .id')"
+          test -n "$id"
+          api="repos/$GITHUB_REPOSITORY/releases/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha and (.assets|length)==0'
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" dist/*
+          for file in dist/*; do
+            sum="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            gh api "$api" | jq -e --arg name "$(basename "$file")" --arg digest "$sum" '
+              any(.assets[]; .name==$name and .digest==$digest and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=false -f make_latest=false --jq .html_url
+          gh api "$api" | jq -e '.draft==false and .prerelease==false and (.assets|length)==5'
