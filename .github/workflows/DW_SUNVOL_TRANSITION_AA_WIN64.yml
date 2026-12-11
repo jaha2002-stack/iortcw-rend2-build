@@ -1,0 +1,141 @@
+name: DarkWolf Rend2 SunVol Transition AA Test Win64
+
+on:
+  push:
+    branches: [test/dw-sunvol-transition-aa-20261211]
+    paths: ['.github/workflows/DW_SUNVOL_TRANSITION_AA_WIN64.yml', 'integration/sunvol-transition-aa/**']
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify the SunVol cascade test and apply isolated transition refinement
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48758140919" | jq -e '
+            .status == "completed" and .conclusion == "success" and
+            .head_sha == "87782fc32d7d660f07ebbb39e5338ec5560e8b61"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48775163942" | jq -e '
+            .status == "completed" and .conclusion == "success" and
+            .head_sha == "9956f9277e3db576daf85a4f8d56e184e2d34cf9"'
+          mkdir incoming source
+          gh release download dw-sunvol-cascade-coverage-test-20261211 -R "$GITHUB_REPOSITORY" \
+            -p 'DarkWolf_Rend2_SunVol_Cascade_Coverage_Test_Win64.zip' -O incoming/base.zip
+          gh release download darkwolf-sun-shadow-receiver-aa-clean-production-20261211 \
+            -R "$GITHUB_REPOSITORY" -p '*Exact_Source.tar.gz' -D incoming
+          mv incoming/*Exact_Source.tar.gz incoming/source.tar.gz
+          cat <<'SUMS' | sha256sum -c
+          20987d10a8dd5eb3dd2c10816d8e225bb8b4466d8892d5c3ea5dbd641ce56630  incoming/base.zip
+          0967902dc2327ba2f2c438ea72faa161ba79b311f69047ab8f3694a7b0207517  incoming/source.tar.gz
+          ecf2272a2cef92f5d71cb264a65f30ba1735a86bc7813e90b17f27e5839e4981  integration/sunvol-cascade-coverage/renderer.patch
+          SUMS
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+          mkdir -p incoming/baseline/SP/code/rend2/glsl
+          cp source/SP/code/rend2/glsl/volumetricsun_{fp,vp}.glsl incoming/baseline/SP/code/rend2/glsl/
+          git -C source init -q
+          git -C source apply --whitespace=error-all "$PWD/integration/sunvol-cascade-coverage/renderer.patch"
+          mkdir -p incoming/pre-transition/SP/code/rend2/glsl
+          cp source/SP/code/rend2/glsl/volumetricsun_{fp,vp}.glsl incoming/pre-transition/SP/code/rend2/glsl/
+          (cd source && sed 's/^[^ ]*  //' SOURCE_SHA256SUMS.txt | while IFS= read -r file; do
+            sha256sum "$file"
+          done) > incoming/pre-transition.sha256
+          git -C source apply --whitespace=error-all "$PWD/integration/sunvol-transition-aa/renderer.patch"
+      - name: Install MinGW and Mesa
+        run: |
+          opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20
+                -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${opts[@]}" update
+          sudo apt-get "${opts[@]}" install -y --no-install-recommends build-essential \
+            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 \
+            python3-opengl python3-numpy libegl1 libegl-mesa0 libgl1-mesa-dri glslang-tools
+      - name: Check transition accuracy, cascade selection and accepted shadow AA
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          EGL_PLATFORM: surfaceless
+          PYOPENGL_PLATFORM: egl
+          MESA_SHADER_CACHE_DISABLE: 'true'
+        run: |
+          python3 -B integration/sun-volumetric-edge/check-shaders.py source
+          /usr/bin/python3 -B integration/sun-volumetric-edge/test-coverage.py source incoming/pre-transition --transition-aa
+          /usr/bin/python3 -B integration/sunvol-transition-aa/test-transitions.py source \
+            incoming/pre-transition/SP/code/rend2/glsl/volumetricsun_fp.glsl
+          /usr/bin/python3 -B integration/sunvol-cascade-coverage/test-cascades.py source \
+            incoming/baseline/SP/code/rend2/glsl/volumetricsun_fp.glsl
+          /usr/bin/python3 -B integration/sun-shadow-receiver-aa/test-receivers.py source
+          python3 -B integration/gameplay-freeze/check-sun-query.py source
+          python3 -B integration/gameplay-freeze/check-flare-errors.py source
+          python3 -B integration/performance-december/check-shadow-pool.py source
+          python3 -B integration/performance-december/check-fixture-bsp.py source
+          python3 -B integration/performance-december/check-light-registry.py source
+          python3 -B integration/forcesun-transition/check.py source
+          python3 -B integration/msaa-edge-v2-production/validate.py
+          python3 -B integration/real-glass-reflection/validate.py
+          python3 -B integration/enhanced-water-v2/validate.py
+          python3 -B integration/enhanced-water-v2/validate.py dwwaterlegacy
+          python3 -B integration/water-reflection-stability/test.py
+      - name: Compile the Win64 renderer
+        run: |
+          mkdir -p logs
+          make -C source/SP -j4 release VERSION=1.51d-SP_DarkWolf-Lamp-Control-V12-Exact-Visible \
+            PLATFORM=mingw32 ARCH=x86_64 BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 \
+            BUILD_GAME_QVM=0 BUILD_BASEGAME=1 BUILD_RENDERER_REND2=1 USE_RENDERER_DLOPEN=1 \
+            CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix \
+            WINDRES=x86_64-w64-mingw32-windres > logs/win64.log 2>&1 \
+            || { tail -150 logs/win64.log; exit 1; }
+          x86_64-w64-mingw32-strip --strip-debug \
+            source/SP/build/release-mingw32-x86_64/renderer_sp_rend2_x64.dll
+      - name: Verify and package the Win64 runtime
+        run: |
+          python3 -B integration/sunvol-transition-aa/package.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_SunVol_Transition_AA_Test_Win64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: SunVol_Transition_AA_Build_Log
+          path: logs/win64.log
+          if-no-files-found: ignore
+
+  release:
+    needs: build
+    if: github.repository == 'jaha2002-stack/iortcw-rend2-build' && github.ref == 'refs/heads/test/dw-sunvol-transition-aa-20261211'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-sunvol-transition-aa-test-20261211
+    steps:
+      - name: Publish verified Win64 test
+        run: |
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" \
+            -n DarkWolf_Rend2_SunVol_Transition_AA_Test_Win64 -D dist
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -r --arg tag "$TAG" '.[] | select(.tag_name==$tag) | .id')"
+          test -n "$id"
+          api="repos/$GITHUB_REPOSITORY/releases/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha and (.assets|length)==0'
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" dist/*
+          for file in dist/*; do
+            sum="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            gh api "$api" | jq -e --arg name "$(basename "$file")" --arg digest "$sum" '
+              any(.assets[]; .name==$name and .digest==$digest and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url

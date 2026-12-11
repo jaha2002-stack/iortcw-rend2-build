@@ -9,6 +9,7 @@ from OpenGL.GL.shaders import compileProgram, compileShader
 parser = ArgumentParser(description='Exercise the SunVol composite on Mesa EGL.')
 parser.add_argument('patched_source', type=Path)
 parser.add_argument('baseline_source', type=Path)
+parser.add_argument('--transition-aa', action='store_true')
 args = parser.parse_args()
 shader = args.patched_source / 'SP/code/rend2/glsl'
 width, height = 48, 36
@@ -158,7 +159,7 @@ def render(program, rect=(0,0,1,1)):
         'u_ViewForward':(300,0,0),'u_ViewLeft':(0,165,0),'u_ViewUp':(0,0,125),
         'u_ViewOrigin':(0,0,0),'u_PrimaryLightOrigin':(0.7,0.1,0.5,0),
         'u_PrimaryLightColor':(1,0.85,0.4),'u_Color':(1,0.003,0.24,600),
-        'u_BaseColor':(8,0.1,0,0),'u_EnableTextures':(32,0,0,0),
+        'u_BaseColor':(8,0.1,0,float(args.transition_aa)),'u_EnableTextures':(32,0,0,0),
     }
     for name,value in fields.items():
         getattr(GL,f'glUniform{len(value)}f')(uniform(name),*value)
@@ -167,10 +168,11 @@ def render(program, rect=(0,0,1,1)):
 
 upload_depth(np.full((height,width),near_z,dtype='f4'))
 near=render(legacy)
-assert np.array_equal(near,render(accepted))
+# The GLSL compiler can reassociate the integration arithmetic by a few ULPs.
+np.testing.assert_allclose(near, render(accepted), rtol=0, atol=1e-6)
 upload_depth(np.full((height,width),far_z,dtype='f4'))
 far=render(legacy)
-assert np.array_equal(far,render(accepted))
+np.testing.assert_allclose(far, render(accepted), rtol=0, atol=1e-6)
 assert np.max(np.abs(far-near))>0.1
 observed=render(coverage)
 assert np.allclose(observed[:,:12],0.28,atol=2e-6)

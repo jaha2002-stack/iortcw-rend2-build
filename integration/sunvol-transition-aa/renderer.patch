@@ -1,0 +1,113 @@
+diff --git a/SP/code/rend2/glsl/volumetricsun_fp.glsl b/SP/code/rend2/glsl/volumetricsun_fp.glsl
+index 657fc13..eb2ef66 100644
+--- a/SP/code/rend2/glsl/volumetricsun_fp.glsl
++++ b/SP/code/rend2/glsl/volumetricsun_fp.glsl
+@@ -2,7 +2,7 @@
+ // Energy calibration shader. v0.3 preserves the v0.2 sampling/PCF/jitter softness.
+ // u_Color:          strength, density, anisotropy, maxDistance
+ // u_EnableTextures: samples, PCF mode (0/1/2), jitter amount, map-response amount
+-// u_BaseColor:      energy gain, soft-knee strength, farther cascade coverage, reserved
++// u_BaseColor:      energy gain, soft-knee strength, farther cascade coverage, transition refinement
+ #if defined(USE_SUN_MULTISAMPLE_DEPTH)
+ uniform sampler2DMS u_ScreenDepthMap;
+ #else
+@@ -255,6 +255,20 @@ float phaseHG(float cosTheta, float g)
+     return (1.0 - gg) / (4.0 * M_PI * pow(denom, 1.5));
+ }
+ 
++float sunTransitionCorrection(float a, float b, vec3 midpoint, int pcfMode, inout int budget)
++{
++    float low = min(a, b);
++    float high = max(a, b);
++    if (budget <= 0 || high - low <= 0.06)
++        return 0.0;
++
++    budget -= 1;
++    float center = clamp(sunVisibility(midpoint, pcfMode), low, high);
++    // A midpoint splits the interval into weights 1/4, 1/2, 1/4.
++    // This interval spans half of a ray step, so change only its midpoint weight.
++    return 0.25 * (center - 0.5 * (a + b)) * smoothstep(0.06, 0.20, high - low);
++}
++
+ vec3 sunRadiance(float maxDepth, vec2 jitterCoord)
+ {
+     float strength = max(u_Color.x, 0.0);
+@@ -280,6 +294,10 @@ vec3 sunRadiance(float maxDepth, vec2 jitterCoord)
+     float transmittance = exp(-density * (worldStep * (0.5 + jitter)));
+     float transmittanceDecay = exp(-density * worldStep);
+     float integrated = 0.0;
++    int transitionBudget = u_BaseColor.w > 0.5 ? 6 : 0;
++    float halfDecay = sqrt(transmittanceDecay);
++    float previousVisibility = 0.0;
++    float joinTransmittance = 0.0;
+ 
+     for (int i = 0; i < VOLUMETRIC_MAX_SAMPLES; ++i)
+     {
+@@ -294,6 +312,20 @@ vec3 sunRadiance(float maxDepth, vec2 jitterCoord)
+         float vb = sunVisibility(worldPos + subStep, pcfMode);
+         float visibility = 0.5 * (va + vb);
+         integrated += visibility * transmittance * density * worldStep;
++        if (transitionBudget > 0)
++        {
++            // Consecutive taps are equally spaced across the loop boundary too.
++            if (i > 0)
++            {
++                float join = sunTransitionCorrection(previousVisibility, va,
++                    worldPos - 2.0 * subStep, pcfMode, transitionBudget);
++                integrated += join * joinTransmittance * density * worldStep;
++            }
++            float center = sunTransitionCorrection(va, vb, worldPos, pcfMode, transitionBudget);
++            integrated += center * transmittance * density * worldStep;
++            previousVisibility = vb;
++            joinTransmittance = transmittance * halfDecay;
++        }
+         transmittance *= transmittanceDecay;
+     }
+ 
+diff --git a/SP/code/rend2/tr_backend.c b/SP/code/rend2/tr_backend.c
+index 85abd1a..0edd0a6 100644
+--- a/SP/code/rend2/tr_backend.c
++++ b/SP/code/rend2/tr_backend.c
+@@ -4496,7 +4496,8 @@ static void RB_VolumetricSun(FBO_t *srcFbo, ivec4_t srcBox)
+ 	VectorSet4(energyParams,
+ 		Com_Clamp(0.0f, 16.0f, r_volumetricSunGain->value),
+ 		Com_Clamp(0.0f, 4.0f, r_volumetricSunKnee->value),
+-		r_dwSunVolCascadeCoverage->integer ? 1.0f : 0.0f, 0.0f);
++		r_dwSunVolCascadeCoverage->integer ? 1.0f : 0.0f,
++		r_dwSunVolTransitionAA->integer ? 1.0f : 0.0f);
+ 	RB_VolumetricSunInputs(&tr.volumetricSunShader, viewInfo, sunDir, volumetricSunColor, qualityParams, energyParams, xmax, ymax);
+ 	GL_BindToTMU(tr.renderDepthImage, TB_NORMALMAP);
+ 
+diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+index de536d0..6c5aa5f 100644
+--- a/SP/code/rend2/tr_init.c
++++ b/SP/code/rend2/tr_init.c
+@@ -459,6 +459,7 @@ cvar_t  *r_volumetricSunMapResponse;
+ cvar_t  *r_volumetricSunGain;
+ cvar_t  *r_volumetricSunKnee;
+ cvar_t  *r_dwSunVolCascadeCoverage;
++cvar_t  *r_dwSunVolTransitionAA;
+ cvar_t *r_volumetricSunMode; // DARKWOLF_SUN_VOLUMETRIC_PERF_ISOLATION_V0_3
+ cvar_t *r_volumetricSunCsmProducer;
+ cvar_t *r_volumetricSunCsmSmart; // DARKWOLF_SUN_VOLUMETRIC_CSM_SMART_UPDATE_V1
+@@ -2222,6 +2223,8 @@ void R_Register( void ) {
+ 	r_volumetricSunKnee = ri.Cvar_Get( "r_volumetricSunKnee", "1.60", CVAR_ARCHIVE );
+ 	r_dwSunVolCascadeCoverage = ri.Cvar_Get("r_dwSunVolCascadeCoverage", "1", CVAR_TEMP);
+ 	ri.Cvar_CheckRange(r_dwSunVolCascadeCoverage, 0, 1, qtrue);
++	r_dwSunVolTransitionAA = ri.Cvar_Get("r_dwSunVolTransitionAA", "1", CVAR_TEMP);
++	ri.Cvar_CheckRange(r_dwSunVolTransitionAA, 0, 1, qtrue);
+ 	// DARKWOLF_SUN_VOLUMETRIC_PERF_ISOLATION_V0_3: live per-frame isolation; r_volumetricSun master stays latched and loaded.
+ 	r_volumetricSunMode = ri.Cvar_Get( "r_volumetricSunMode", "1", CVAR_ARCHIVE );
+ 	r_volumetricSunCsmProducer = ri.Cvar_Get( "r_volumetricSunCsmProducer", "1", CVAR_ARCHIVE );
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index a7d4614..5624241 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -2726,6 +2726,7 @@ extern  cvar_t  *r_volumetricSunMapResponse;
+ extern  cvar_t  *r_volumetricSunGain;
+ extern  cvar_t  *r_volumetricSunKnee;
+ extern  cvar_t  *r_dwSunVolCascadeCoverage;
++extern  cvar_t  *r_dwSunVolTransitionAA;
+ extern cvar_t *r_volumetricSunMode; // DARKWOLF_SUN_VOLUMETRIC_PERF_ISOLATION_V0_3: 0 bypass raymarch, 1 run
+ extern cvar_t *r_volumetricSunCsmProducer; // 0 freeze/skip producer, 1 production producer
+ extern cvar_t *r_volumetricSunCsmSmart; // DARKWOLF_SUN_VOLUMETRIC_CSM_SMART_UPDATE_V1: 0=fixed legacy cadence, 1=smart staggered cache reuse
