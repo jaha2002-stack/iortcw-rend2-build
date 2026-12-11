@@ -20,13 +20,6 @@ function Start-PresentMon([string[]]$Arguments, [string]$LogPrefix) {
         -RedirectStandardError "$LogPrefix-stderr.txt" -PassThru
 }
 
-function Test-EtwAccess {
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
-    $logUsers = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-559')
-    $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or $principal.IsInRole($logUsers)
-}
-
 function Read-EventFields($Event) {
     $fields = @{}
     $xml = [xml]$Event.ToXml()
@@ -100,6 +93,7 @@ Write-Line $SessionInfo "key`tvalue"
 Write-Line $SessionInfo "production_run`t48706968991"
 Write-Line $SessionInfo "qpc_frequency`t$([Diagnostics.Stopwatch]::Frequency)"
 Write-Line $SessionInfo "renderer_gpu_timestamps`t0"
+Write-Line $SessionInfo "presentmon_privilege`tcurrent_user"
 Write-Line $Memory "qpc`tworking_set_bytes`tprivate_bytes`tprocess_cpu_seconds"
 Write-Line $Modules "qpc`tmodule`tbase_hex`tsize_bytes"
 Write-Line $Markers "qpc`tutc`tevent"
@@ -159,7 +153,6 @@ $started = Get-Date
 Write-Line $SessionInfo "start_utc`t$($started.ToUniversalTime().ToString('o'))"
 Write-Line $SessionInfo "launch_qpc`t$([Diagnostics.Stopwatch]::GetTimestamp())"
 $trace = $null
-$traceElevated = $false
 $gameProcess = $null
 $traceName = 'DarkWolf-' + $SessionId
 try {
@@ -170,17 +163,11 @@ try {
             '--v2_metrics','--qpc_time','--no_console_stats','--no_track_input',
             '--terminate_on_proc_exit','--timed','1200','--terminate_after_timed',
             '--output_file', (Quote-Argument $PresentCsv))
-        if (Test-EtwAccess) {
-            $trace = Start-PresentMon $traceArgs (Join-Path $Session 'presentmon')
-        } else {
-            Write-Host 'Windows may ask permission to start PresentMon. Only the tracer is elevated.'
-            $etwLaunch = @{FilePath=$PresentMon; ArgumentList=($traceArgs -join ' ');
-                WorkingDirectory=$Root; WindowStyle='Minimized'; Verb='RunAs'; PassThru=$true}
-            $trace = Start-Process @etwLaunch
-            $traceElevated = $true
-        }
-        Write-Line $SessionInfo "presentmon_elevated_launch`t$([int]$traceElevated)"
+        $trace = Start-PresentMon $traceArgs (Join-Path $Session 'presentmon')
         Write-Line $SessionInfo "presentmon_pid`t$($trace.Id)"
+        if ($trace.WaitForExit(500) -and $trace.ExitCode -ne 0) {
+            Write-Warning 'PresentMon could not start a trace with the current permissions. Local diagnostics are recording.'
+        }
     } catch {
         Write-Line $SessionInfo "presentmon_launch`tfailed"
         Write-Warning 'PresentMon did not start. The game and local diagnostics can continue.'
@@ -237,7 +224,7 @@ try {
 } finally {
     if ($Hotkey) { [DarkWolfMarker]::Close() }
     try {
-        if ($trace -and !$trace.WaitForExit(5000) -and !$traceElevated) {
+        if ($trace -and !$trace.WaitForExit(5000)) {
             $stopTrace = Start-PresentMon @('--session_name', $traceName, '--terminate_existing_session') (Join-Path $Session 'presentmon-stop')
             if (!$stopTrace.WaitForExit(5000)) { $stopTrace.Kill() }
             if (!$trace.WaitForExit(5000)) { $trace.Kill(); $trace.WaitForExit() }

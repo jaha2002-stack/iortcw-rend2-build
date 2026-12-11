@@ -1,0 +1,92 @@
+name: DarkWolf Rend2 Unified Performance Without Elevation
+
+on:
+  push:
+    branches: [test/dw-unified-performance-no-admin-20261211]
+    paths:
+      - '.github/workflows/DW_UNIFIED_PERFORMANCE_NO_ADMIN_WIN64.yml'
+      - 'integration/unified-performance/**'
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Repackage verified diagnostics without recompiling
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48708729178" | jq -e '
+            .status == "completed" and .conclusion == "success" and
+            .head_sha == "ab0b00b2cf75074574ba55acf79cb23488cbaa37"'
+          gh release download dw-unified-performance-test-20261211 -R "$GITHUB_REPOSITORY" \
+            -p DarkWolf_Rend2_Unified_Performance_Test_Win64.zip -D incoming
+          python3 -B integration/unified-performance/package-no-admin.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Unified_Performance_No_Admin_Win64
+          path: dist/*
+          if-no-files-found: error
+
+  launcher:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Validate Windows PowerShell launcher and access-denied child exit
+        shell: powershell
+        run: |
+          $path = (Resolve-Path 'integration/unified-performance/DarkWolf_Performance.ps1').Path
+          $tokens = $null
+          $errors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { throw ($errors | Out-String) }
+          if ($ast.Extent.Text -match '(?i)RunAs|restart_as_admin|WindowsPrincipal') { throw 'Elevation option present' }
+          $definition = $ast.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Start-PresentMon'
+          }, $true)
+          . ([ScriptBlock]::Create($definition.Extent.Text))
+          $PresentMon = "$env:SystemRoot\System32\cmd.exe"
+          $Root = $env:RUNNER_TEMP
+          $stub = Start-PresentMon @('/d','/c','exit','5') (Join-Path $Root 'access-denied-stub')
+          if (!$stub.WaitForExit(5000) -or $stub.ExitCode -ne 5) { throw 'Could not observe a tracer failure' }
+
+  release:
+    needs: [package, launcher]
+    if: github.repository == 'jaha2002-stack/iortcw-rend2-build' && github.ref == 'refs/heads/test/dw-unified-performance-no-admin-20261211'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-unified-performance-no-admin-20261211
+    steps:
+      - name: Publish verified test
+        run: |
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" \
+            -n DarkWolf_Rend2_Unified_Performance_No_Admin_Win64 -D dist
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate | jq -r --arg tag "$TAG" '.[] | select(.tag_name==$tag) | .id')"
+          test -n "$id"
+          api="repos/$GITHUB_REPOSITORY/releases/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha and (.assets|length)==0'
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" dist/*
+          for file in dist/*; do
+            sum="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            gh api "$api" | jq -e --arg name "$(basename "$file")" --arg digest "$sum" '
+              any(.assets[]; .name==$name and .digest==$digest and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
