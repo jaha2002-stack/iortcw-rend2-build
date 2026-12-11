@@ -15,9 +15,11 @@ function Write-Line([string]$File, [string]$Text) {
 }
 
 function Start-PresentMon([string[]]$Arguments, [string]$LogPrefix) {
-    Start-Process -FilePath $PresentMon -ArgumentList ($Arguments -join ' ') -WorkingDirectory $Root `
+    $process = Start-Process -FilePath $PresentMon -ArgumentList ($Arguments -join ' ') -WorkingDirectory $Root `
         -WindowStyle Hidden -RedirectStandardOutput "$LogPrefix-stdout.txt" `
         -RedirectStandardError "$LogPrefix-stderr.txt" -PassThru
+    try { $null = $process.Handle } catch [InvalidOperationException] { }
+    $process
 }
 
 function Read-EventFields($Event) {
