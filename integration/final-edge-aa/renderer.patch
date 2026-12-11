@@ -1,0 +1,264 @@
+diff --git a/SP/code/rend2/glsl/dwfinal_fp.glsl b/SP/code/rend2/glsl/dwfinal_fp.glsl
+index c4fc541..96eae5a 100644
+--- a/SP/code/rend2/glsl/dwfinal_fp.glsl
++++ b/SP/code/rend2/glsl/dwfinal_fp.glsl
+@@ -3,22 +3,76 @@
+ uniform sampler2D u_TextureMap;
+ uniform vec2 u_InvTexRes;
+ uniform vec4 u_ViewInfo; // normalized viewport bounds, half-texel inset
+-uniform vec4 u_Color;    // x CAS; y LUT; z mode 0/1/2
++uniform vec4 u_Color;    // x CAS; y LUT; z mode 0/1/2; w final edge AA
+ varying vec2 var_Tex1;
+ 
+-vec3 DW_CAS(vec2 uv, vec3 center)
++const vec3 DW_LUMA = vec3(0.2126, 0.7152, 0.0722);
++
++struct DW_Neighborhood
++{
++    vec3 n, s, w, e;
++    vec3 nw, ne, sw, se;
++};
++
++vec3 DW_Sample(vec2 uv, vec2 offset)
++{
++    return texture2D(u_TextureMap,
++        clamp(uv + offset * u_InvTexRes, u_ViewInfo.xy, u_ViewInfo.zw)).rgb;
++}
++
++DW_Neighborhood DW_ReadNeighborhood(vec2 uv)
++{
++    DW_Neighborhood taps;
++    taps.n  = DW_Sample(uv, vec2( 0.0, -1.0));
++    taps.s  = DW_Sample(uv, vec2( 0.0,  1.0));
++    taps.w  = DW_Sample(uv, vec2(-1.0,  0.0));
++    taps.e  = DW_Sample(uv, vec2( 1.0,  0.0));
++    taps.nw = DW_Sample(uv, vec2(-1.0, -1.0));
++    taps.ne = DW_Sample(uv, vec2( 1.0, -1.0));
++    taps.sw = DW_Sample(uv, vec2(-1.0,  1.0));
++    taps.se = DW_Sample(uv, vec2( 1.0,  1.0));
++    return taps;
++}
++
++vec3 DW_FinalEdgeAA(vec2 uv, vec3 center, DW_Neighborhood taps, out float weight)
++{
++    float m = dot(center, DW_LUMA);
++    float n = dot(taps.n, DW_LUMA), s = dot(taps.s, DW_LUMA);
++    float w = dot(taps.w, DW_LUMA), e = dot(taps.e, DW_LUMA);
++    float low = min(m, min(min(n, s), min(w, e)));
++    float high = max(m, max(max(n, s), max(w, e)));
++    float range = high - low;
++    float threshold = max(0.024, 0.14 * high);
++    weight = 0.0;
++    if (range <= threshold)
++        return center;
++
++    float nw = dot(taps.nw, DW_LUMA), ne = dot(taps.ne, DW_LUMA);
++    float sw = dot(taps.sw, DW_LUMA), se = dot(taps.se, DW_LUMA);
++    vec2 gradient = vec2((ne + 2.0 * e + se) - (nw + 2.0 * w + sw),
++                         (sw + 2.0 * s + se) - (nw + 2.0 * n + ne));
++    vec2 magnitude = abs(gradient);
++    float major = max(magnitude.x, magnitude.y);
++    // Flat gradients and axis-aligned edges lack a diagonal stair step.
++    float curvature = abs((n + s + w + e) * 0.25 - m);
++    if (major <= 1.1 * range || min(magnitude.x, magnitude.y) <= 0.05 * major ||
++        curvature <= 0.035 * range)
++        return center;
++
++    vec2 offset = vec2(-gradient.y, gradient.x) / major;
++    vec3 filtered = 0.5 * (DW_Sample(uv, offset) + DW_Sample(uv, -offset));
++    weight = smoothstep(threshold, 2.0 * threshold, range) *
++             smoothstep(0.035, 0.16, curvature / range);
++    if (abs(dot(filtered, DW_LUMA) - m) < 0.001)
++        weight = 0.0;
++    return filtered;
++}
++
++vec3 DW_CAS(vec3 center, DW_Neighborhood taps)
+ {
+-    vec2 lo = u_ViewInfo.xy;
+-    vec2 hi = u_ViewInfo.zw;
+     // 9-tap neighborhood: distinguish high-frequency texture detail from hard edges.
+-    vec3 n  = texture2D(u_TextureMap, clamp(uv + vec2( 0.0, -u_InvTexRes.y), lo, hi)).rgb;
+-    vec3 s  = texture2D(u_TextureMap, clamp(uv + vec2( 0.0,  u_InvTexRes.y), lo, hi)).rgb;
+-    vec3 w  = texture2D(u_TextureMap, clamp(uv + vec2(-u_InvTexRes.x, 0.0), lo, hi)).rgb;
+-    vec3 e  = texture2D(u_TextureMap, clamp(uv + vec2( u_InvTexRes.x, 0.0), lo, hi)).rgb;
+-    vec3 nw = texture2D(u_TextureMap, clamp(uv + vec2(-u_InvTexRes.x, -u_InvTexRes.y), lo, hi)).rgb;
+-    vec3 ne = texture2D(u_TextureMap, clamp(uv + vec2( u_InvTexRes.x, -u_InvTexRes.y), lo, hi)).rgb;
+-    vec3 sw = texture2D(u_TextureMap, clamp(uv + vec2(-u_InvTexRes.x,  u_InvTexRes.y), lo, hi)).rgb;
+-    vec3 se = texture2D(u_TextureMap, clamp(uv + vec2( u_InvTexRes.x,  u_InvTexRes.y), lo, hi)).rgb;
++    vec3 n = taps.n, s = taps.s, w = taps.w, e = taps.e;
++    vec3 nw = taps.nw, ne = taps.ne, sw = taps.sw, se = taps.se;
+     vec3 mn = min(center, min(min(n, s), min(w, e)));
+     vec3 mx = max(center, max(max(n, s), max(w, e)));
+     mn = min(mn, min(min(nw, ne), min(sw, se)));
+@@ -67,8 +121,17 @@ void main()
+ {
+     vec4 scene = texture2D(u_TextureMap, var_Tex1);
+     vec3 rgb = clamp(scene.rgb, 0.0, 1.0);
+-    if (u_Color.x > 0.0)
+-        rgb = DW_CAS(var_Tex1, rgb);
++    if (u_Color.x > 0.0 || u_Color.w > 0.0)
++    {
++        DW_Neighborhood taps = DW_ReadNeighborhood(var_Tex1);
++        float edgeWeight = 0.0;
++        vec3 edgeColor = rgb;
++        if (u_Color.w > 0.0)
++            edgeColor = DW_FinalEdgeAA(var_Tex1, rgb, taps, edgeWeight);
++        if (u_Color.x > 0.0)
++            rgb = DW_CAS(rgb, taps);
++        rgb = mix(rgb, edgeColor, edgeWeight);
++    }
+     if (u_Color.y > 0.0)
+         rgb = mix(rgb, DW_Lut(rgb), clamp(u_Color.y, 0.0, 1.0));
+     gl_FragColor = vec4(rgb, scene.a);
+diff --git a/SP/code/rend2/tr_backend.c b/SP/code/rend2/tr_backend.c
+index fff8027..5d98415 100644
+--- a/SP/code/rend2/tr_backend.c
++++ b/SP/code/rend2/tr_backend.c
+@@ -10506,34 +10506,50 @@ RB_PostProcess
+ // before resolve-to-screen, never touches HDR donors/shadows/SSGI or UI.
+ static void RB_DWFinalPolish(FBO_t *srcFbo, ivec4_t srcBox)
+ {
++	FBO_t *inputFbo, *outputFbo;
+ 	vec4_t parms, bounds;
+ 	int lutIndex;
+-	float cas = (r_dwCas && r_dwCas->integer) ? Com_Clamp(0.0f, 0.75f, r_dwCasStrength->value) : 0.0f;
+-	float lut = (r_dwLut && r_dwLut->integer) ? Com_Clamp(0.0f, 1.0f, r_dwLutStrength->value) : 0.0f;
+-	if (cas <= 0.0f && lut <= 0.0f)
+-		return; // exact old framebuffer path, no draw/bind/copy when disabled
+-	if (!srcFbo || !srcFbo->colorImage[0] || !tr.screenScratchFbo ||
++	qboolean toneMapped = r_hdr->integer && (r_toneMap->integer || r_forceToneMap->integer);
++	float cas = (toneMapped && r_dwCas->integer) ? Com_Clamp(0.0f, 0.75f, r_dwCasStrength->value) : 0.0f;
++	float lut = (toneMapped && r_dwLut->integer) ? Com_Clamp(0.0f, 1.0f, r_dwLutStrength->value) : 0.0f;
++	// The shared output is RGBA8, so skip the pass for untone-mapped floating-point scenes.
++	qboolean edgeAA = r_dwFinalEdgeAA->integer && (!r_hdr->integer || toneMapped);
++	if (cas <= 0.0f && lut <= 0.0f && !edgeAA)
++		return;
++	if (!tr.screenScratchFbo ||
+ 		!tr.screenScratchFbo->colorImage[0] || srcFbo == tr.screenScratchFbo ||
+ 		!tr.dwFinalPolishShader.program || srcBox[2] <= 0 || srcBox[3] <= 0)
+ 		return;
+-	// This shader is LDR-only: do not alter HDR energy when tone mapping is disabled.
+-	if (!r_hdr || !r_hdr->integer ||
+-		!(r_toneMap->integer || r_forceToneMap->integer))
+-		return;
++	if (srcFbo)
++	{
++		inputFbo = srcFbo;
++		outputFbo = tr.screenScratchFbo;
++		if (!inputFbo->colorImage[0])
++			return;
++	}
++	else
++	{
++		// Keep legacy LDR geometry on the default framebuffer. Capture only
++		// the finished view, then write the filtered scene back before the HUD.
++		if (!glRefConfig.framebufferBlit || !edgeAA)
++			return;
++		inputFbo = tr.screenScratchFbo;
++		outputFbo = NULL;
++		FBO_FastBlit(NULL, srcBox, inputFbo, srcBox, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++	}
+ 	lutIndex = r_dwLutMode ? Com_Clamp(0, 2, r_dwLutMode->integer) : 0;
+-	if (lut <= 0.0f && cas <= 0.0f)
+-		return;
+-	VectorSet4(parms, cas, lut, (float)lutIndex, 0.0f);
++	VectorSet4(parms, cas, lut, (float)lutIndex, edgeAA ? 1.0f : 0.0f);
+ 	VectorSet4(bounds,
+-		(srcBox[0] + 0.5f) / (float)srcFbo->width,
+-		(srcBox[1] + 0.5f) / (float)srcFbo->height,
+-		(srcBox[0] + srcBox[2] - 0.5f) / (float)srcFbo->width,
+-		(srcBox[1] + srcBox[3] - 0.5f) / (float)srcFbo->height);
++		(srcBox[0] + 0.5f) / (float)inputFbo->width,
++		(srcBox[1] + 0.5f) / (float)inputFbo->height,
++		(srcBox[0] + srcBox[2] - 0.5f) / (float)inputFbo->width,
++		(srcBox[1] + srcBox[3] - 0.5f) / (float)inputFbo->height);
+ 	GLSL_BindProgram(&tr.dwFinalPolishShader);
+ 	GLSL_SetUniformVec4(&tr.dwFinalPolishShader, UNIFORM_VIEWINFO, bounds);
+-	FBO_Blit(srcFbo, srcBox, NULL, tr.screenScratchFbo, srcBox,
++	FBO_Blit(inputFbo, srcBox, NULL, outputFbo, srcBox,
+ 		&tr.dwFinalPolishShader, parms, 0);
+-	FBO_FastBlit(tr.screenScratchFbo, srcBox, srcFbo, srcBox, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++	if (srcFbo)
++		FBO_FastBlit(outputFbo, srcBox, srcFbo, srcBox, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+ }
+ 
+ const void *RB_PostProcess(const void *data)
+diff --git a/SP/code/rend2/tr_glsl.c b/SP/code/rend2/tr_glsl.c
+index a9012dd..bc279be 100644
+--- a/SP/code/rend2/tr_glsl.c
++++ b/SP/code/rend2/tr_glsl.c
+@@ -1624,9 +1624,8 @@ void GLSL_InitGPUShaders(void)
+ 
+ 	numEtcShaders++;
+ 
+-	// DARKWOLF_CAS_A2C_LUT_V01: do not compile optional shader when both features are OFF.
+-	// Both enable CVars are latched, so program lifetime cannot race with a live toggle.
+-	if ((r_dwCas && r_dwCas->integer) || (r_dwLut && r_dwLut->integer))
++	// Each feature's enable cvar is latched for the lifetime of the shader.
++	if (r_dwCas->integer || r_dwLut->integer || r_dwFinalEdgeAA->integer)
+ 	{
+ 		attribs = ATTR_POSITION | ATTR_TEXCOORD;
+ 		extradefines[0] = '\0';
+@@ -1634,7 +1633,7 @@ void GLSL_InitGPUShaders(void)
+ 			qtrue, fallbackShader_dwfinal_vp, fallbackShader_dwfinal_fp))
+ 		{
+ 			// This feature is not required to play; failure must never break RC4 startup.
+-			ri.Printf(PRINT_WARNING, "DW final-polish shader unavailable; CAS/LUT disabled for this session.\n");
++			ri.Printf(PRINT_WARNING, "DW final-polish shader unavailable; CAS/LUT/final edge AA disabled for this session.\n");
+ 			Com_Memset(&tr.dwFinalPolishShader, 0, sizeof(tr.dwFinalPolishShader));
+ 		}
+ 		else
+diff --git a/SP/code/rend2/tr_image.c b/SP/code/rend2/tr_image.c
+index 596bdaf..e882966 100644
+--- a/SP/code/rend2/tr_image.c
++++ b/SP/code/rend2/tr_image.c
+@@ -3029,7 +3029,7 @@ void R_CreateBuiltinImages( void ) {
+                 MAX(1, width / 2), MAX(1, height / 2), IMGTYPE_COLORALPHA,
+                 IMGFLAG_NO_COMPRESSION | IMGFLAG_CLAMPTOEDGE, GL_RGBA16F_ARB);
+ 
+-		if (r_shadowBlur->integer || r_hdr->integer)
++		if (r_shadowBlur->integer || r_hdr->integer || r_dwFinalEdgeAA->integer)
+ 			tr.screenScratchImage = R_CreateImage("screenScratch", NULL, width, height, IMGTYPE_COLORALPHA, IMGFLAG_NO_COMPRESSION | IMGFLAG_CLAMPTOEDGE, rgbFormat);
+ 
+ 		if (r_shadowBlur->integer || r_ssao->integer)
+diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+index 8fae975..b10d9e2 100644
+--- a/SP/code/rend2/tr_init.c
++++ b/SP/code/rend2/tr_init.c
+@@ -405,6 +405,7 @@ cvar_t *r_dwMaterialFidelity;
+ // DARKWOLF_CAS_A2C_LUT_V01: independent safe-off feature toggles.
+ cvar_t *r_dwCas;
+ cvar_t *r_dwCasStrength;
++cvar_t *r_dwFinalEdgeAA;
+ cvar_t *r_dwWaterMode;
+ cvar_t *r_dwWaterStyle;
+ cvar_t *r_dwWaterUniversal;
+@@ -2121,6 +2122,7 @@ void R_Register( void ) {
+ 	// DARKWOLF_CAS_A2C_LUT_V01: no forced on/reset, no effects changed without opt-in.
+ 	r_dwCas = ri.Cvar_Get("r_dwCas", "1", CVAR_ARCHIVE | CVAR_LATCH);
+ 	r_dwCasStrength = ri.Cvar_Get("r_dwCasStrength", "0.55", CVAR_ARCHIVE);
++	r_dwFinalEdgeAA = ri.Cvar_Get("r_dwFinalEdgeAA", "1", CVAR_ARCHIVE | CVAR_LATCH);
+ 	r_dwWaterMode = ri.Cvar_Get("r_dwWaterMode", "2", CVAR_ARCHIVE);
+ 	ri.Cvar_CheckRange(r_dwWaterMode, 0, 3, qtrue);
+     r_dwWaterStyle = ri.Cvar_Get("r_dwWaterStyle", "1", CVAR_ARCHIVE);
+@@ -2173,6 +2175,7 @@ void R_Register( void ) {
+ 	r_dwLutMode = ri.Cvar_Get("r_dwLutMode", "1", CVAR_ARCHIVE);
+ 	ri.Cvar_CheckRange(r_dwCas, 0, 1, qtrue);
+ 	ri.Cvar_CheckRange(r_dwCasStrength, 0.0f, 0.75f, qfalse);
++	ri.Cvar_CheckRange(r_dwFinalEdgeAA, 0, 1, qtrue);
+ 	ri.Cvar_CheckRange(r_dwA2C, 0, 1, qtrue);
+ 	r_dwAlphaCutoutEdgeFix = ri.Cvar_Get("r_dwAlphaCutoutEdgeFix", "1", CVAR_ARCHIVE);
+ 	ri.Cvar_CheckRange(r_dwAlphaCutoutEdgeFix, 0, 1, qtrue);
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index 803defb..ae4ef40 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -2234,6 +2234,7 @@ extern cvar_t *r_dwMaterialFidelity;
+ // DARKWOLF_CAS_A2C_LUT_V01
+ extern cvar_t *r_dwCas;
+ extern cvar_t *r_dwCasStrength;
++extern cvar_t *r_dwFinalEdgeAA;
+ extern cvar_t *r_dwWaterMode;
+ extern cvar_t *r_dwWaterStyle;
+ extern cvar_t *r_dwWaterUniversal;
