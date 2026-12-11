@@ -1,0 +1,346 @@
+diff --git a/SP/code/rend2/glsl/lightall_fp.glsl b/SP/code/rend2/glsl/lightall_fp.glsl
+index 68e71ee..d2c115f 100644
+--- a/SP/code/rend2/glsl/lightall_fp.glsl
++++ b/SP/code/rend2/glsl/lightall_fp.glsl
+@@ -20,6 +20,32 @@ uniform sampler2D u_SpecularMap;
+ 
+ #if defined(USE_SHADOWMAP)
+ uniform sampler2D u_ShadowMap;
++#if defined(DW_SUN_RECEIVER_LAYERS)
++uniform vec4 u_ViewInfo; // zfar / znear, enable receiver selection
++
++float sunReceiverVisibility(vec2 uv)
++{
++	if (u_ViewInfo.y < 0.5)
++		return texture2D(u_ShadowMap, uv).r;
++
++	// Packed depth is read at the pixel, never interpolated between pixels.
++	vec4 mask = texelFetch(u_ShadowMap, ivec2(gl_FragCoord.xy), 0);
++	float high = floor(mask.a * 255.0 + 0.5);
++	float side = floor(high / 64.0);
++	if (side < 1.0 || side > 2.0)
++	{
++		if (all(equal(fract(gl_FragCoord.xy), vec2(0.5))))
++			return mask.r;
++		return texture2D(u_ShadowMap, uv).r;
++	}
++
++	float low = floor(mask.b * 255.0 + 0.5);
++	float split = (mod(high, 64.0) * 256.0 + low) / 16383.0;
++	float depth = 1.0 / mix(u_ViewInfo.x, 1.0, gl_FragCoord.z);
++	bool nearReceiver = depth < split;
++	return nearReceiver == (side == 1.0) ? mask.g : mask.r;
++}
++#endif
+ #endif
+ 
+ #if defined(USE_DLIGHT_SHADOWMAP)
+@@ -886,7 +912,11 @@ void main()
+ 
+   #if defined(USE_SHADOWMAP) 
+ 	vec2 shadowTex = gl_FragCoord.xy * r_FBufScale;
++#if defined(DW_SUN_RECEIVER_LAYERS)
++	float shadowValue = sunReceiverVisibility(shadowTex);
++#else
+ 	float shadowValue = texture2D(u_ShadowMap, shadowTex).r;
++#endif
+ 
+ 	// surfaces not facing the light are always shadowed
+ 	shadowValue *= clamp(dot(N, var_PrimaryLightDir.xyz), 0.0, 1.0);
+diff --git a/SP/code/rend2/glsl/shadowmask_fp.glsl b/SP/code/rend2/glsl/shadowmask_fp.glsl
+index ef70baa..5598418 100644
+--- a/SP/code/rend2/glsl/shadowmask_fp.glsl
++++ b/SP/code/rend2/glsl/shadowmask_fp.glsl
+@@ -1,4 +1,7 @@
+ uniform sampler2D u_ScreenDepthMap;
++#if defined(DW_SUN_RECEIVER_LAYERS)
++uniform sampler2DMS u_ScreenImageMap;
++#endif
+ 
+ uniform sampler2DShadow u_ShadowMap;
+ #if defined(USE_SHADOW_CASCADE)
+@@ -15,7 +18,7 @@ uniform mat4      u_ShadowMvp4;
+ #endif
+ 
+ uniform vec3   u_ViewOrigin;
+-uniform vec4   u_ViewInfo; // zfar / znear, zfar
++uniform vec4   u_ViewInfo; // zfar / znear, zfar, depth sample count or zero
+ 
+ varying vec2   var_DepthTex;
+ varying vec3   var_ViewDir;
+@@ -78,10 +81,9 @@ float PCF(const sampler2DShadow shadowmap, const vec2 st, const float dist)
+ 	return mult;
+ }
+ 
+-float getLinearDepth(sampler2D depthMap, vec2 tex, float zFarDivZNear)
++float linearDepth(float windowDepth)
+ {
+-	float sampleZDivW = texture2D(depthMap, tex).r - DEPTH_MAX_ERROR;
+-	return 1.0 / mix(zFarDivZNear, 1.0, sampleZDivW);
++	return 1.0 / mix(u_ViewInfo.x, 1.0, windowDepth - DEPTH_MAX_ERROR);
+ }
+ 
+ bool shadowCoordInside(const vec4 shadowpos)
+@@ -104,12 +106,11 @@ float cascadeBlend(const vec4 shadowpos)
+ 	return smoothstep(0.82, 0.98, max(edge.x, edge.y));
+ }
+ 
+-void main()
++float receiverShadow(float depth)
+ {
+ 	float result;
+ 	float blend;
+ 
+-	float depth = getLinearDepth(u_ScreenDepthMap, var_DepthTex, u_ViewInfo.x);
+ 	vec4 biasPos = vec4(u_ViewOrigin + var_ViewDir * (depth - 0.5 / u_ViewInfo.x), 1.0);
+ 
+ 	vec4 shadowpos = u_ShadowMvp * biasPos;
+@@ -166,5 +167,74 @@ void main()
+ 	result = sampleShadow(u_ShadowMap, shadowpos);
+ #endif
+ 
+-	gl_FragColor = vec4(vec3(result), 1.0);
++	return result;
++}
++
++#if defined(DW_SUN_RECEIVER_LAYERS)
++vec4 receiverLayers(float resolvedDepth, float resolvedShadow)
++{
++	vec4 stock = vec4(vec3(resolvedShadow), 1.0);
++	if (u_ViewInfo.z < 2.0)
++		return stock;
++
++	ivec2 pixel = ivec2(gl_FragCoord.xy);
++	int sampleCount = int(u_ViewInfo.z);
++	float nearest = 1.0;
++	float farthest = 0.0;
++	for (int sampleIndex = 0; sampleIndex < sampleCount; ++sampleIndex)
++	{
++		float z = texelFetch(u_ScreenImageMap, pixel, sampleIndex).r;
++		nearest = min(nearest, z);
++		farthest = max(farthest, z);
++	}
++	nearest = linearDepth(nearest);
++	farthest = linearDepth(farthest);
++	float span = farthest - nearest;
++	// Allow ordinary in-pixel depth changes and leave room for the packed split.
++	if (span <= max(max(0.75 / u_ViewInfo.y, 4.0 / 16383.0), 0.01 * nearest))
++		return stock;
++
++	float split = 0.5 * (nearest + farthest);
++	float nearEnd = nearest;
++	float farStart = farthest;
++	float alternateDepth = 0.0;
++	float alternateCount = 0.0;
++	bool alternateNear = resolvedDepth >= split;
++	for (int sampleIndex = 0; sampleIndex < sampleCount; ++sampleIndex)
++	{
++		float z = linearDepth(texelFetch(u_ScreenImageMap, pixel, sampleIndex).r);
++		bool nearSample = z < split;
++		if (nearSample)
++			nearEnd = max(nearEnd, z);
++		else
++			farStart = min(farStart, z);
++		if (nearSample == alternateNear)
++		{
++			alternateDepth += z;
++			alternateCount += 1.0;
++		}
++	}
++	// A continuous receiver slope must keep its original visibility.
++	if (farStart - nearEnd < 0.60 * span || alternateCount < 1.0)
++		return stock;
++
++	float alternateShadow = receiverShadow(alternateDepth / alternateCount);
++	float encoded = floor(0.5 * (nearEnd + farStart) * 16383.0 + 0.5)
++	             + (alternateNear ? 16384.0 : 32768.0);
++	// Keep the original visibility in R for legacy consumers. B and A
++	// hold the 14-bit linear-depth split and the side served by G.
++	return vec4(resolvedShadow, alternateShadow, mod(encoded, 256.0) / 255.0,
++	            floor(encoded / 256.0) / 255.0);
++}
++#endif
++
++void main()
++{
++	float depth = linearDepth(texture2D(u_ScreenDepthMap, var_DepthTex).r);
++	float shadow = receiverShadow(depth);
++#if defined(DW_SUN_RECEIVER_LAYERS)
++	gl_FragColor = receiverLayers(depth, shadow);
++#else
++	gl_FragColor = vec4(vec3(shadow), 1.0);
++#endif
+ }
+diff --git a/SP/code/rend2/tr_backend.c b/SP/code/rend2/tr_backend.c
+index e4e9f0e..9e15077 100644
+--- a/SP/code/rend2/tr_backend.c
++++ b/SP/code/rend2/tr_backend.c
+@@ -2292,6 +2292,7 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 
+ 	backEnd.refdef = cmd->refdef;
+     backEnd.viewParms = cmd->viewParms;
++	backEnd.sunShadowReceiverLayers = qfalse;
+     if ((tr.dwWaterReflectionFbo && cmd->viewParms.targetFbo==tr.dwWaterReflectionFbo) ||
+         (DW_GlassSlotForFbo(cmd->viewParms.targetFbo)>=0)) {
+         mat4_t projection, modelview;
+@@ -2535,6 +2536,13 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 				GLSL_BindProgram(&tr.shadowmaskShader);
+ 
+ 				GL_BindToTMU(tr.renderDepthImage, TB_COLORMAP);
++				backEnd.sunShadowReceiverLayers = r_dwSunShadowReceiverAA->integer &&
++					r_dwSunShadowEdgeAA->integer != 2 && tr.volumetricCoverageDepthTexture &&
++					!r_shadowBlur->integer && oldFbo == tr.renderFbo &&
++					!backEnd.viewParms.isPortal && !backEnd.viewParms.targetFbo;
++				if (backEnd.sunShadowReceiverLayers)
++					GL_BindMultiTexture(GL_TEXTURE0 + TB_NORMALMAP, GL_TEXTURE_2D_MULTISAMPLE,
++						tr.volumetricCoverageDepthTexture);
+ 
+ 				if (useCascades)
+ 				{
+@@ -2569,6 +2577,7 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 					VectorScale(backEnd.refdef.viewaxis[2], ymax, viewVector);
+ 					GLSL_SetUniformVec3(&tr.shadowmaskShader, UNIFORM_VIEWUP, viewVector);
+ 
++					viewInfo[2] = backEnd.sunShadowReceiverLayers ? tr.volumetricCoverageSamples : 0.0f;
+ 					GLSL_SetUniformVec4(&tr.shadowmaskShader, UNIFORM_VIEWINFO, viewInfo);
+ 				}
+ 
+@@ -2577,6 +2586,8 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 				RB_InstantQuad2(quadVerts, texCoords);
+ 				if (linearSunMask)
+ 					FBO_BindSunMaskSampler(qfalse, useCascades);
++				if (backEnd.sunShadowReceiverLayers)
++					GL_BindMultiTexture(GL_TEXTURE0 + TB_NORMALMAP, GL_TEXTURE_2D_MULTISAMPLE, 0);
+ 
+ 				if (r_shadowBlur->integer)
+ 				{
+diff --git a/SP/code/rend2/tr_fbo.c b/SP/code/rend2/tr_fbo.c
+index 752d603..5910c32 100644
+--- a/SP/code/rend2/tr_fbo.c
++++ b/SP/code/rend2/tr_fbo.c
+@@ -409,7 +409,7 @@ void FBO_Bind(FBO_t * fbo)
+ FBO_Init
+ ============
+ */
+-// Use the scene's original depth coverage for volumetrics after the color resolve.
++// Retain the scene's original depth for volumetrics and direct sun receivers.
+ #define MAX_VOLUMETRIC_COVERAGE_SAMPLES 32
+ typedef void (APIENTRYP getTexLevelProc_t)(GLenum, GLint, GLenum, GLint *);
+ static qboolean FBO_AttachVolumetricCoverageDepth(FBO_t *fbo, int samples)
+@@ -420,8 +420,11 @@ static qboolean FBO_AttachVolumetricCoverageDepth(FBO_t *fbo, int samples)
+     GLuint texture;
+     GLenum error;
+ 
+-    if (!r_hdr->integer || !(r_volumetricSun->integer || r_volumetricLocal->integer) ||
+-        !QGL_VERSION_ATLEAST(3, 2) ||
++    if (!(r_hdr->integer && (r_volumetricSun->integer || r_volumetricLocal->integer)) &&
++        !(r_sunlightMode->integer && !r_shadowBlur->integer))
++        return qfalse;
++
++    if (!QGL_VERSION_ATLEAST(3, 2) ||
+         (glRefConfig.glslMajorVersion == 1 && glRefConfig.glslMinorVersion < 50) ||
+         samples > MAX_VOLUMETRIC_COVERAGE_SAMPLES)
+         return qfalse;
+diff --git a/SP/code/rend2/tr_glsl.c b/SP/code/rend2/tr_glsl.c
+index bc279be..c79409c 100644
+--- a/SP/code/rend2/tr_glsl.c
++++ b/SP/code/rend2/tr_glsl.c
+@@ -1445,6 +1445,8 @@ void GLSL_InitGPUShaders(void)
+ 		if (i & LIGHTDEF_USE_SHADOWMAP)
+ 		{
+ 			Q_strcat(extradefines, 1024, "#define USE_SHADOWMAP\n");
++			if (tr.volumetricCoverageDepthTexture && !r_shadowBlur->integer)
++				Q_strcat(extradefines, 1024, "#define DW_SUN_RECEIVER_LAYERS\n");
+ 
+ 			if (r_sunlightMode->integer == 1)
+ 				Q_strcat(extradefines, 1024, "#define SHADOWMAP_MODULATE\n");
+@@ -1681,6 +1683,9 @@ void GLSL_InitGPUShaders(void)
+ 	if (r_shadowCascadeZFar->integer != 0)
+ 		Q_strcat(extradefines, 1024, "#define USE_SHADOW_CASCADE\n");
+ 
++	if (tr.volumetricCoverageDepthTexture && !r_shadowBlur->integer)
++		Q_strcat(extradefines, 1024, "#define DW_SUN_RECEIVER_LAYERS\n");
++
+ 	Q_strcat(extradefines, 1024, va("#define r_shadowMapSize %f\n", r_shadowMapSize->value));
+ 	Q_strcat(extradefines, 1024, va("#define r_shadowCascadeZFar %f\n", r_shadowCascadeZFar->value));
+ 
+@@ -1693,12 +1698,18 @@ void GLSL_InitGPUShaders(void)
+ 	GLSL_InitUniforms(&tr.shadowmaskShader);
+ 
+ 	GLSL_SetUniformInt(&tr.shadowmaskShader, UNIFORM_SCREENDEPTHMAP, TB_COLORMAP);
++	GLSL_SetUniformInt(&tr.shadowmaskShader, UNIFORM_SCREENIMAGEMAP, TB_NORMALMAP);
+ 	GLSL_SetUniformInt(&tr.shadowmaskShader, UNIFORM_SHADOWMAP,  TB_SHADOWMAP);
+ 	GLSL_SetUniformInt(&tr.shadowmaskShader, UNIFORM_SHADOWMAP2, TB_SHADOWMAP2);
+ 	GLSL_SetUniformInt(&tr.shadowmaskShader, UNIFORM_SHADOWMAP3, TB_SHADOWMAP3);
+ 	GLSL_SetUniformInt(&tr.shadowmaskShader, UNIFORM_SHADOWMAP4, TB_SHADOWMAP4);
+ 
+ 	GLSL_FinishGPUShader(&tr.shadowmaskShader);
++	if (r_sunlightMode->integer)
++	{
++		int receiverSamples = !r_shadowBlur->integer ? tr.volumetricCoverageSamples : 0;
++		ri.Printf(PRINT_ALL, "DW_SUN_SHADOW_RECEIVER_AA samples=%d\n", receiverSamples);
++	}
+ 
+ 	numEtcShaders++;
+ 
+diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+index bad3b01..be8ef72 100644
+--- a/SP/code/rend2/tr_init.c
++++ b/SP/code/rend2/tr_init.c
+@@ -483,6 +483,7 @@ cvar_t *r_volumetricLocalSpotDepthReject;
+ cvar_t  *r_sunShadows;
+ cvar_t  *r_shadowFilter;
+ cvar_t  *r_dwSunShadowEdgeAA;
++cvar_t  *r_dwSunShadowReceiverAA;
+ cvar_t  *r_shadowBlur;
+ cvar_t  *r_shadowMapSize;
+ cvar_t  *r_shadowCascadeZNear;
+@@ -2267,6 +2268,8 @@ void R_Register( void ) {
+ 	r_shadowFilter = ri.Cvar_Get( "r_shadowFilter", "4", CVAR_ARCHIVE | CVAR_LATCH );
+ 	r_dwSunShadowEdgeAA = ri.Cvar_Get("r_dwSunShadowEdgeAA", "1", CVAR_TEMP);
+ 	ri.Cvar_CheckRange(r_dwSunShadowEdgeAA, 0, 2, qtrue);
++	r_dwSunShadowReceiverAA = ri.Cvar_Get("r_dwSunShadowReceiverAA", "1", CVAR_TEMP);
++	ri.Cvar_CheckRange(r_dwSunShadowReceiverAA, 0, 1, qtrue);
+ 	r_shadowBlur = ri.Cvar_Get("r_shadowBlur", "0", CVAR_ARCHIVE | CVAR_LATCH);
+ 	r_shadowMapSize = ri.Cvar_Get("r_shadowMapSize", "1024", CVAR_ARCHIVE | CVAR_LATCH);
+ 	r_shadowCascadeZNear = ri.Cvar_Get( "r_shadowCascadeZNear", "8", CVAR_ARCHIVE | CVAR_LATCH );
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index 6f34479..84c186e 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -1803,6 +1803,7 @@ typedef struct {
+ 	backEndCounters_t	pc;
+ 	qboolean	isHyperspace;
+ 	trRefEntity_t	*currentEntity;
++	qboolean		sunShadowReceiverLayers;
+ 	qboolean	skyRenderedThisView;	// flag for drawing sun
+ 
+ 	qboolean	projection2D;	// if qtrue, drawstretchpic doesn't need to change modes
+@@ -2749,6 +2750,7 @@ extern cvar_t *r_volumetricLocalSpotDepthReject;
+ extern  cvar_t  *r_sunShadows;
+ extern  cvar_t  *r_shadowFilter;
+ extern  cvar_t  *r_dwSunShadowEdgeAA;
++extern  cvar_t  *r_dwSunShadowReceiverAA;
+ extern  cvar_t  *r_shadowBlur;
+ extern  cvar_t  *r_shadowMapSize;
+ extern  cvar_t  *r_shadowCascadeZNear;
+diff --git a/SP/code/rend2/tr_shade.c b/SP/code/rend2/tr_shade.c
+index 83be239..f02bfda 100644
+--- a/SP/code/rend2/tr_shade.c
++++ b/SP/code/rend2/tr_shade.c
+@@ -2426,6 +2426,15 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
+ 				// FIXME: screenShadowImage is NULL if no framebuffers
+ 				if (tr.screenShadowImage)
+ 					GL_BindToTMU(r_dwSunShadowEdgeAA->integer == 2 ? tr.whiteImage : tr.screenShadowImage, TB_SHADOWMAP);
++				if (tr.volumetricCoverageDepthTexture && !r_shadowBlur->integer)
++				{
++					qboolean receiverLayers = backEnd.sunShadowReceiverLayers &&
++						!(pStage->stateBits & (GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS | GLS_DEPTHTEST_DISABLE)) &&
++						!(backEnd.currentEntity->e.renderfx & RF_DEPTHHACK);
++					vec4_t viewInfo = { backEnd.viewParms.zFar / r_znear->value,
++						receiverLayers ? 1.0f : 0.0f, 0.0f, 0.0f };
++					GLSL_SetUniformVec4(sp, UNIFORM_VIEWINFO, viewInfo);
++				}
+ 				GLSL_SetUniformVec3(sp, UNIFORM_PRIMARYLIGHTAMBIENT, backEnd.refdef.sunAmbCol);
+ 				if (r_pbr->integer)
+ 				{
