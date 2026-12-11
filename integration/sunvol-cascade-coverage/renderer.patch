@@ -1,0 +1,153 @@
+diff --git a/SP/code/rend2/glsl/volumetricsun_fp.glsl b/SP/code/rend2/glsl/volumetricsun_fp.glsl
+index 088a12f..657fc13 100644
+--- a/SP/code/rend2/glsl/volumetricsun_fp.glsl
++++ b/SP/code/rend2/glsl/volumetricsun_fp.glsl
+@@ -2,7 +2,7 @@
+ // Energy calibration shader. v0.3 preserves the v0.2 sampling/PCF/jitter softness.
+ // u_Color:          strength, density, anisotropy, maxDistance
+ // u_EnableTextures: samples, PCF mode (0/1/2), jitter amount, map-response amount
+-// u_BaseColor:      energy gain, soft-knee strength, reserved, reserved
++// u_BaseColor:      energy gain, soft-knee strength, farther cascade coverage, reserved
+ #if defined(USE_SUN_MULTISAMPLE_DEPTH)
+ uniform sampler2DMS u_ScreenDepthMap;
+ #else
+@@ -165,55 +165,74 @@ float dwCascadeWeight(vec4 p)
+     return x * x * (3.0 - 2.0 * x);
+ }
+ 
+-float sunVisibility(vec3 worldPos, int pcfMode)
+-{
+-    vec4 p = u_ShadowMvp * vec4(worldPos, 1.0);
+ #if defined(USE_SHADOW_CASCADE)
++float lastSunCascadeVisibility(vec4 world, int pcfMode)
++{
++    vec4 p = u_ShadowMvp4 * world;
++    if (insideShadowClip(p))
++        return pcfShadow3(toShadowTex(p), pcfMode) * dwCascadeWeight(p);
++    return 0.0;
++}
++
++float farSunCascadeVisibility(vec4 world, int pcfMode)
++{
++    vec4 p = u_ShadowMvp3 * world;
+     if (insideShadowClip(p))
+     {
+-        float v = pcfShadow0(toShadowTex(p), pcfMode);
++        float v = pcfShadow2(toShadowTex(p), pcfMode);
+         float w = dwCascadeWeight(p);
+         if (w < 0.999)
+         {
+-            vec4 next = u_ShadowMvp2 * vec4(worldPos, 1.0);
++            vec4 next = u_ShadowMvp4 * world;
+             if (insideShadowClip(next))
+-                return mix(pcfShadow1(toShadowTex(next), pcfMode), v, w);
+-            return v * w; // no next map: conservative fade, never unshadowed light
++                return mix(pcfShadow3(toShadowTex(next), pcfMode), v, w);
++            return v * w;
+         }
+         return v;
+     }
+-    p = u_ShadowMvp2 * vec4(worldPos, 1.0);
++    return lastSunCascadeVisibility(world, pcfMode);
++}
++#endif
++
++float sunVisibility(vec3 worldPos, int pcfMode)
++{
++    vec4 world = vec4(worldPos, 1.0);
++    vec4 p = u_ShadowMvp * world;
++#if defined(USE_SHADOW_CASCADE)
+     if (insideShadowClip(p))
+     {
+-        float v = pcfShadow1(toShadowTex(p), pcfMode);
++        float v = pcfShadow0(toShadowTex(p), pcfMode);
+         float w = dwCascadeWeight(p);
+         if (w < 0.999)
+         {
+-            vec4 next = u_ShadowMvp3 * vec4(worldPos, 1.0);
++            vec4 next = u_ShadowMvp2 * world;
+             if (insideShadowClip(next))
+-                return mix(pcfShadow2(toShadowTex(next), pcfMode), v, w);
++                return mix(pcfShadow1(toShadowTex(next), pcfMode), v, w);
++            // An uncovered adjacent cascade can still have valid coverage farther out.
++            // Reuse the visibility this ray would receive just past the current cascade.
++            if (u_BaseColor.z > 0.5)
++                return mix(farSunCascadeVisibility(world, pcfMode), v, w);
+             return v * w;
+         }
+         return v;
+     }
+-    p = u_ShadowMvp3 * vec4(worldPos, 1.0);
++    p = u_ShadowMvp2 * world;
+     if (insideShadowClip(p))
+     {
+-        float v = pcfShadow2(toShadowTex(p), pcfMode);
++        float v = pcfShadow1(toShadowTex(p), pcfMode);
+         float w = dwCascadeWeight(p);
+         if (w < 0.999)
+         {
+-            vec4 next = u_ShadowMvp4 * vec4(worldPos, 1.0);
++            vec4 next = u_ShadowMvp3 * world;
+             if (insideShadowClip(next))
+-                return mix(pcfShadow3(toShadowTex(next), pcfMode), v, w);
++                return mix(pcfShadow2(toShadowTex(next), pcfMode), v, w);
++            if (u_BaseColor.z > 0.5)
++                return mix(lastSunCascadeVisibility(world, pcfMode), v, w);
+             return v * w;
+         }
+         return v;
+     }
+-    p = u_ShadowMvp4 * vec4(worldPos, 1.0);
+-    if (insideShadowClip(p))
+-        return pcfShadow3(toShadowTex(p), pcfMode) * dwCascadeWeight(p);
+-    return 0.0;
++    return farSunCascadeVisibility(world, pcfMode);
+ #else
+     if (!insideShadowClip(p)) return 0.0;
+     return pcfShadow0(toShadowTex(p), pcfMode) * dwCascadeWeight(p);
+diff --git a/SP/code/rend2/tr_backend.c b/SP/code/rend2/tr_backend.c
+index 9e15077..85abd1a 100644
+--- a/SP/code/rend2/tr_backend.c
++++ b/SP/code/rend2/tr_backend.c
+@@ -4496,7 +4496,7 @@ static void RB_VolumetricSun(FBO_t *srcFbo, ivec4_t srcBox)
+ 	VectorSet4(energyParams,
+ 		Com_Clamp(0.0f, 16.0f, r_volumetricSunGain->value),
+ 		Com_Clamp(0.0f, 4.0f, r_volumetricSunKnee->value),
+-		0.0f, 0.0f);
++		r_dwSunVolCascadeCoverage->integer ? 1.0f : 0.0f, 0.0f);
+ 	RB_VolumetricSunInputs(&tr.volumetricSunShader, viewInfo, sunDir, volumetricSunColor, qualityParams, energyParams, xmax, ymax);
+ 	GL_BindToTMU(tr.renderDepthImage, TB_NORMALMAP);
+ 
+diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+index be8ef72..de536d0 100644
+--- a/SP/code/rend2/tr_init.c
++++ b/SP/code/rend2/tr_init.c
+@@ -458,6 +458,7 @@ cvar_t  *r_volumetricSunJitter;
+ cvar_t  *r_volumetricSunMapResponse;
+ cvar_t  *r_volumetricSunGain;
+ cvar_t  *r_volumetricSunKnee;
++cvar_t  *r_dwSunVolCascadeCoverage;
+ cvar_t *r_volumetricSunMode; // DARKWOLF_SUN_VOLUMETRIC_PERF_ISOLATION_V0_3
+ cvar_t *r_volumetricSunCsmProducer;
+ cvar_t *r_volumetricSunCsmSmart; // DARKWOLF_SUN_VOLUMETRIC_CSM_SMART_UPDATE_V1
+@@ -2219,6 +2220,8 @@ void R_Register( void ) {
+ 	r_volumetricSunMapResponse = ri.Cvar_Get( "r_volumetricSunMapResponse", "1.0", CVAR_ARCHIVE );
+ 	r_volumetricSunGain = ri.Cvar_Get( "r_volumetricSunGain", "8.0", CVAR_ARCHIVE );
+ 	r_volumetricSunKnee = ri.Cvar_Get( "r_volumetricSunKnee", "1.60", CVAR_ARCHIVE );
++	r_dwSunVolCascadeCoverage = ri.Cvar_Get("r_dwSunVolCascadeCoverage", "1", CVAR_TEMP);
++	ri.Cvar_CheckRange(r_dwSunVolCascadeCoverage, 0, 1, qtrue);
+ 	// DARKWOLF_SUN_VOLUMETRIC_PERF_ISOLATION_V0_3: live per-frame isolation; r_volumetricSun master stays latched and loaded.
+ 	r_volumetricSunMode = ri.Cvar_Get( "r_volumetricSunMode", "1", CVAR_ARCHIVE );
+ 	r_volumetricSunCsmProducer = ri.Cvar_Get( "r_volumetricSunCsmProducer", "1", CVAR_ARCHIVE );
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index 84c186e..a7d4614 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -2725,6 +2725,7 @@ extern  cvar_t  *r_volumetricSunJitter;
+ extern  cvar_t  *r_volumetricSunMapResponse;
+ extern  cvar_t  *r_volumetricSunGain;
+ extern  cvar_t  *r_volumetricSunKnee;
++extern  cvar_t  *r_dwSunVolCascadeCoverage;
+ extern cvar_t *r_volumetricSunMode; // DARKWOLF_SUN_VOLUMETRIC_PERF_ISOLATION_V0_3: 0 bypass raymarch, 1 run
+ extern cvar_t *r_volumetricSunCsmProducer; // 0 freeze/skip producer, 1 production producer
+ extern cvar_t *r_volumetricSunCsmSmart; // DARKWOLF_SUN_VOLUMETRIC_CSM_SMART_UPDATE_V1: 0=fixed legacy cadence, 1=smart staggered cache reuse
