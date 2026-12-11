@@ -1,0 +1,148 @@
+diff --git a/SP/code/rend2/tr_architecture.inc b/SP/code/rend2/tr_architecture.inc
+index 7e3cad9..a466714 100644
+--- a/SP/code/rend2/tr_architecture.inc
++++ b/SP/code/rend2/tr_architecture.inc
+@@ -11,6 +11,7 @@ static unsigned int R_ArchHash(unsigned int h, const void *data, int n)
+ unsigned int R_ArchitecturalBrushKey(const trRefEntity_t *entities, int count,
+                                      const vec3_t origin, float range)
+ {
++    dwPerfScope_t scope = DwPerfBegin(DW_PERF_ARCH_BRUSH_KEY, qfalse);
+     unsigned int h=2166136261u;int i,j,k,c,number=0;
+     for(i=0;i<count;++i) {
+         const refEntity_t *e=&entities[i].e;model_t *m;vec3_t lo,hi;
+@@ -31,6 +32,7 @@ unsigned int R_ArchitecturalBrushKey(const trRefEntity_t *entities, int count,
+         h=R_ArchHash(h,e->origin,sizeof(e->origin));h=R_ArchHash(h,e->axis,sizeof(e->axis));
+         h=R_ArchHash(h,&e->customShader,sizeof(e->customShader));
+     }
++    DwPerfEnd(scope);
+     return number ? (h?h:1u) : 0;
+ }
+ 
+diff --git a/SP/code/rend2/tr_dw_perf.inc b/SP/code/rend2/tr_dw_perf.inc
+index f9ee708..7e4e911 100644
+--- a/SP/code/rend2/tr_dw_perf.inc
++++ b/SP/code/rend2/tr_dw_perf.inc
+@@ -35,7 +35,8 @@ static const char *const dwPerfNames[] = {
+     "flare_metadata", "flare_gl_error_query", "flare_gl_state_reads",
+     "flare_surface", "flare_tess_upload", "flare_tess_orphan", "flare_gl_end_check",
+     "flare_timestamp_mark", "flare_timestamp_poll", "flare_copy_bindings",
+-    "world_shadow_copy", "world_shadow_attach", "point_shadow_attach", "swap_resolve", "postfx_store"
++    "world_shadow_copy", "world_shadow_attach", "point_shadow_attach", "swap_resolve", "postfx_store",
++    "arch_brush_key", "world_shadow_build", "world_shadow_submit", "world_shadow_drain"
+ };
+ 
+ static dwPerfFile_t dwRenderLog, dwGpuLog;
+@@ -57,6 +58,7 @@ static dwGpuFrame_t *dwGpuCurrent;
+ static unsigned int dwRenderFrame;
+ static int dwRenderStamp, dwRenderFlush, dwSettingsStamp, dwMemoryStamp;
+ static uint64_t dwRenderStart, dwLastPresent;
++static uint64_t dwSwapStart, dwSwapEnd;
+ static double dwCollectMs;
+ static double dwCpuTimes[DW_PERF_COUNT];
+ static unsigned int dwCounts[DW_PERF_COUNTERS];
+@@ -109,7 +111,7 @@ static void DwPerfHeader(dwPerfFile_t *file, const char *prefix)
+     if (file == &dwRenderLog)
+         DwPerfWrite(file, "\tview_forward_x\tview_forward_y\tview_forward_z\tsun_gpu_mode\tsun_gpu_pending_views\tflare_deferred_batches\tflare_strict_rechecks\tflare_timestamp_pending\tflare_timestamp_ready\tflare_timestamp_skipped\tflare_cached_state_batches");
+     if (file == &dwRenderLog)
+-        DwPerfWrite(file, "\tworld_shadow_copied_faces\tworld_shadow_direct_faces\tpoint_shadow_copied_faces\tpoint_shadow_direct_faces");
++        DwPerfWrite(file, "\tworld_shadow_copied_faces\tworld_shadow_direct_faces\tpoint_shadow_copied_faces\tpoint_shadow_direct_faces\tframe_start_counter\tswap_start_counter\tswap_end_counter\tdisplay_fullscreen");
+     DwPerfWrite(file, "\n");
+     DwPerfFlush(file);
+ }
+@@ -202,6 +204,9 @@ void DwPerfRenderInit(void)
+     DwPerfWrite(&dwRenderLog, "device\t%d\t%d\t%d\t%s\t%s\t%s\n", ri.Milliseconds(), glConfig.vidWidth,
+         glConfig.vidHeight, glConfig.vendor_string, glConfig.renderer_string, glConfig.version_string);
+     DwPerfWrite(&dwRenderLog, "swap_interval\t%d\t%d\n", ri.Milliseconds(), SDL_GL_GetSwapInterval());
++    /* SDL uses QueryPerformanceCounter on Windows, shared with ETW. */
++    DwPerfWrite(&dwRenderLog, "performance_frequency\t%llu\n",
++        (unsigned long long)SDL_GetPerformanceFrequency());
+     DwPerfPointShadowPool();
+     dwSettingsStamp = -5000;
+     dwMemoryStamp = ri.Milliseconds();
+@@ -309,6 +314,7 @@ void DwPerfRenderBegin(void)
+     dwRenderFrame++;
+     dwRenderStamp = ri.Milliseconds();
+     dwRenderStart = SDL_GetPerformanceCounter();
++    dwSwapStart = dwSwapEnd = 0;
+     dwRenderActive = qtrue;
+     memset(dwCpuTimes, 0, sizeof(dwCpuTimes));
+     memset(dwCounts, 0, sizeof(dwCounts));
+@@ -454,6 +460,8 @@ void DwPerfRenderEnd(void)
+         dwCounts[DW_PERF_FLARE_TIMESTAMP_SKIPPED], dwCounts[DW_PERF_FLARE_CACHED_STATE]);
+     DwPerfWrite(&dwRenderLog, "\t%u\t%u\t%u\t%u", dwCounts[DW_PERF_WORLD_SHADOW_COPIED],
+         dwCounts[DW_PERF_WORLD_SHADOW_DIRECT], dwCounts[DW_PERF_POINT_SHADOW_COPIED], dwCounts[DW_PERF_POINT_SHADOW_DIRECT]);
++    DwPerfWrite(&dwRenderLog, "\t%llu\t%llu\t%llu\t%d", (unsigned long long)dwRenderStart,
++        (unsigned long long)dwSwapStart, (unsigned long long)dwSwapEnd, glConfig.isFullscreen);
+     DwPerfWrite(&dwRenderLog, "\n");
+     if (dwGpuCurrent) {
+         dwGpuCurrent->pending = dwGpuCurrent->lastEnd >= 0;
+@@ -496,6 +504,7 @@ dwPerfScope_t DwPerfBegin(dwPerfStage_t kind, qboolean gpu)
+ 
+ void DwPerfEnd(dwPerfScope_t scope)
+ {
++    uint64_t end;
+     if (!scope.cpu)
+         return;
+     if (scope.query >= 0 && dwGpuCurrent) {
+@@ -503,7 +512,12 @@ void DwPerfEnd(dwPerfScope_t scope)
+         dwGpuCurrent->pairs[scope.query].ended = qtrue;
+         dwGpuCurrent->lastEnd = scope.query * 2 + 1;
+     }
+-    dwCpuTimes[scope.kind] += DwPerfMilliseconds(scope.cpu, SDL_GetPerformanceCounter());
++    end = SDL_GetPerformanceCounter();
++    if (scope.kind == DW_PERF_PRESENT) {
++        dwSwapStart = scope.cpu;
++        dwSwapEnd = end;
++    }
++    dwCpuTimes[scope.kind] += DwPerfMilliseconds(scope.cpu, end);
+     dwCounts[scope.kind]++;
+ }
+ 
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index 803defb..3016c57 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -3426,6 +3426,8 @@ typedef enum {
+     DW_PERF_FLARE_GL_END_CHECK, DW_PERF_FLARE_TIMESTAMP_MARK, DW_PERF_FLARE_TIMESTAMP_POLL,
+     DW_PERF_FLARE_COPY_BINDINGS, DW_PERF_WORLD_SHADOW_COPY, DW_PERF_WORLD_SHADOW_ATTACH,
+     DW_PERF_POINT_SHADOW_ATTACH, DW_PERF_SWAP_RESOLVE, DW_PERF_POSTFX_STORE,
++    DW_PERF_ARCH_BRUSH_KEY, DW_PERF_WORLD_SHADOW_BUILD, DW_PERF_WORLD_SHADOW_SUBMIT,
++    DW_PERF_WORLD_SHADOW_DRAIN,
+     DW_PERF_COUNT, DW_PERF_DROP, DW_PERF_LOCAL_PASS, DW_PERF_FIRE_PASS,
+     DW_PERF_CACHE_HIT, DW_PERF_CACHE_LATE_HIT, DW_PERF_CACHE_CAPTURE,
+     DW_PERF_SUN_QUERY_PENDING, DW_PERF_FLARE_DEFERRED_BATCH, DW_PERF_FLARE_STRICT_RECHECK,
+diff --git a/SP/code/rend2/tr_main.c b/SP/code/rend2/tr_main.c
+index dc96efb..cc762dc 100644
+--- a/SP/code/rend2/tr_main.c
++++ b/SP/code/rend2/tr_main.c
+@@ -3210,6 +3210,7 @@ void R_RenderDlightWorldOcclusion(const refdef_t *fd)
+ 		if (slot < 0)
+ 		{
+ 			unsigned int oldest = ~0u;
++			dwPerfScope_t scope;
+ 			DwPerfCount(DW_PERF_CACHE_CAPTURE);
+ 			viewParms_t shadowParms;
+ 			float range = 64.0f;
+@@ -3243,16 +3244,22 @@ void R_RenderDlightWorldOcclusion(const refdef_t *fd)
+ 			// Cold-cache captures can fill the render command buffer.
+ 			// Consume earlier views before reusing their storage; submit each new
+ 			// face completely before declaring the cache entry valid. No glFinish.
++			scope = DwPerfBegin(DW_PERF_WORLD_SHADOW_DRAIN, qfalse);
+ 			R_IssuePendingRenderCommands();
++			DwPerfEnd(scope);
+ 			tr.refdef.numDrawSurfs = 0;
+ 			for (side = 0; side < 6; ++side)
+ 			{
+ 				shadowParms.targetFboLayer = side;
+ 				R_FireVolProductionSetCubeAxis(&shadowParms, side);
++				scope = DwPerfBegin(DW_PERF_WORLD_SHADOW_BUILD, qfalse);
+ 				R_RenderView(&shadowParms);
+ 				if (!tr.dlightWorldDirectFbo)
+ 					R_AddCapShadowmapCmd(DLIGHT_WORLD_MAP_BASE + slot, side);
++				DwPerfEnd(scope);
++				scope = DwPerfBegin(DW_PERF_WORLD_SHADOW_SUBMIT, qfalse);
+ 				R_IssuePendingRenderCommands();
++				DwPerfEnd(scope);
+ 				tr.refdef.numDrawSurfs = 0;
+ 			}
+ 			cache = &tr.dlightWorldCache[slot];
