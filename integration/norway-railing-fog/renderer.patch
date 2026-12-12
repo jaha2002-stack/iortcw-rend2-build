@@ -1,0 +1,115 @@
+diff --git a/SP/code/rend2/glsl/generic_fp.glsl b/SP/code/rend2/glsl/generic_fp.glsl
+index f4ee853..8956296 100644
+--- a/SP/code/rend2/glsl/generic_fp.glsl
++++ b/SP/code/rend2/glsl/generic_fp.glsl
+@@ -10,6 +10,9 @@ uniform vec2      u_InvTexRes;
+ 
+ varying vec2      var_DiffuseTex;
+ varying vec4      var_Color;
++#if defined(USE_WOLF_FOG_LINEAR) || defined(USE_WOLF_FOG_EXPONENTIAL)
++varying float     var_UnfoggedAlpha;
++#endif
+ 
+ float FST1LinearDepth(float rawDepth)
+ {
+@@ -52,6 +55,14 @@ void main()
+ 		if (alpha <= 0.0)
+ 			discard;
+ 	}
++#if defined(USE_WOLF_FOG_LINEAR) || defined(USE_WOLF_FOG_EXPONENTIAL)
++	else if (u_AlphaTest == 6)
++	{
++		// Test material coverage before fog, then blend with the fogged alpha.
++		if (color.a * var_UnfoggedAlpha < 0.5 || alpha <= 0.0)
++			discard;
++	}
++#endif
+ 
+ 	gl_FragColor.rgb = color.rgb * var_Color.rgb;
+ 	gl_FragColor.a = alpha;
+diff --git a/SP/code/rend2/glsl/generic_vp.glsl b/SP/code/rend2/glsl/generic_vp.glsl
+index ab28fe1..3f12e5f 100644
+--- a/SP/code/rend2/glsl/generic_vp.glsl
++++ b/SP/code/rend2/glsl/generic_vp.glsl
+@@ -77,6 +77,9 @@ uniform mat4 u_BoneMatrix[MAX_GLSL_BONES];
+ 
+ varying vec2   var_DiffuseTex;
+ varying vec4   var_Color;
++#if defined(USE_WOLF_FOG_LINEAR) || defined(USE_WOLF_FOG_EXPONENTIAL)
++varying float     var_UnfoggedAlpha;
++#endif
+ 
+ #if defined(USE_DEFORM_VERTEXES)
+ vec3 DeformPosition(const vec3 pos, const vec3 normal, const vec2 st)
+@@ -334,6 +337,10 @@ void main()
+ 	var_Color = u_VertColor * attr_Color + u_BaseColor;
+ #endif
+ 
++#if defined(USE_WOLF_FOG_LINEAR) || defined(USE_WOLF_FOG_EXPONENTIAL)
++	var_UnfoggedAlpha = var_Color.a;
++#endif
++
+ #if defined(USE_FOG)
+ 	var_Color *= vec4(1.0) - u_FogColorMask * sqrt(clamp(CalcFog(position), 0.0, 1.0));
+ #endif
+diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+index 6c5aa5f..452781d 100644
+--- a/SP/code/rend2/tr_init.c
++++ b/SP/code/rend2/tr_init.c
+@@ -430,6 +430,7 @@ cvar_t *r_dwWaterMapColors[DW_WATER_COLOR_MAPS];
+ cvar_t *r_dwA2C;
+ cvar_t *r_dwAlphaCutoutEdgeFix;
+ cvar_t *r_dwWorldCutoutAA;
++cvar_t *r_dwNorwayRailingFogFix;
+ cvar_t *r_dwLut;
+ cvar_t *r_dwLutStrength;
+ cvar_t *r_dwLutMode;
+@@ -2185,6 +2186,8 @@ void R_Register( void ) {
+ 	ri.Cvar_CheckRange(r_dwAlphaCutoutEdgeFix, 0, 1, qtrue);
+ 	r_dwWorldCutoutAA = ri.Cvar_Get("r_dwWorldCutoutAA", "2", CVAR_ARCHIVE);
+ 	ri.Cvar_CheckRange(r_dwWorldCutoutAA, 0, 2, qtrue);
++	r_dwNorwayRailingFogFix = ri.Cvar_Get("r_dwNorwayRailingFogFix", "1", CVAR_TEMP);
++	ri.Cvar_CheckRange(r_dwNorwayRailingFogFix, 0, 1, qtrue);
+ 	ri.Cvar_CheckRange(r_dwLut, 0, 1, qtrue);
+ 	ri.Cvar_CheckRange(r_dwLutStrength, 0.0f, 1.0f, qfalse);
+ 	ri.Cvar_CheckRange(r_dwLutMode, 0, 2, qtrue);
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index 5624241..c77321a 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -2258,6 +2258,7 @@ extern cvar_t *r_dwWaterMapColors[DW_WATER_COLOR_MAPS];
+ extern cvar_t *r_dwA2C;
+ extern cvar_t *r_dwAlphaCutoutEdgeFix;
+ extern cvar_t *r_dwWorldCutoutAA;
++extern cvar_t *r_dwNorwayRailingFogFix;
+ extern cvar_t *r_dwLut;
+ extern cvar_t *r_dwLutStrength;
+ extern cvar_t *r_dwLutMode;
+diff --git a/SP/code/rend2/tr_shade.c b/SP/code/rend2/tr_shade.c
+index f02bfda..1ad2b23 100644
+--- a/SP/code/rend2/tr_shade.c
++++ b/SP/code/rend2/tr_shade.c
+@@ -2184,7 +2184,22 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
+ 		}
+ 		else if ((pStage->stateBits & GLS_ATEST_BITS) == GLS_ATEST_GE_80)
+ 		{
+-			GLSL_SetUniformInt(sp, UNIFORM_ALPHATEST, dwWorldA2CMode==2 ? 5 : (dwA2C ? 4 : 3));
++			int alphaTest = dwWorldA2CMode == 2 ? 5 : (dwA2C ? 4 : 3);
++
++			// Keep the Norway railing cutout separate from its fog blend.
++			if (glFog && stage == 0 && r_dwNorwayRailingFogFix->integer &&
++				pStage->adjustColorsForFog == ACFF_MODULATE_ALPHA &&
++				(pStage->stateBits & (GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS | GLS_DEPTHMASK_TRUE)) ==
++					(GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA | GLS_DEPTHMASK_TRUE) &&
++				backEnd.currentEntity == &tr.worldEntity &&
++				!backEnd.viewParms.targetFbo && !backEnd.viewParms.isPortal && !backEnd.viewParms.isMirror &&
++				!(backEnd.refdef.rdflags & (RDF_NOWORLDMODEL | RDF_SKYBOXPORTAL | RDF_DRAWINGSKY | RDF_SNOOPERVIEW)) &&
++				tr.world && !Q_stricmp(tr.world->baseName, "norway") &&
++				!Q_stricmp(tess.shader->name, "textures/alpha/chateau_c08"))
++			{
++				alphaTest = 6;
++			}
++			GLSL_SetUniformInt(sp, UNIFORM_ALPHATEST, alphaTest);
+ 		}
+ 		else
+ 		{
