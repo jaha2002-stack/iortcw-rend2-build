@@ -1,6 +1,6 @@
-"""Make a reversible addon with original ORM data for seven inspected atlases."""
+"""Make a reversible material addon for seven inspected atlases."""
+import argparse
 import io
-import sys
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
@@ -11,11 +11,21 @@ def orm(roughness, metal=0):
     return 255, round(255 * roughness), round(255 * metal)
 
 
-def make_map(size, roughness, metal, areas):
-    image = Image.new('RGB', (size, size), orm(roughness, metal))
+def legacy_specular(roughness, metal):
+    if metal:
+        reflectance = 0.092 + 0.34 * metal
+    else:
+        reflectance = 0.026 if roughness >= 0.8 else 0.04
+    strength = round(255 * reflectance)
+    # The stock r_glossType 1 reads alpha as smoothness in r_pbr 0.
+    return strength, strength, strength, round(255 * (1 - roughness))
+
+
+def make_map(size, roughness, metal, areas, mode, encode):
+    image = Image.new(mode, (size, size), encode(roughness, metal))
     draw = ImageDraw.Draw(image)
     for polygon, surface_roughness, surface_metal in areas:
-        draw.polygon(polygon, fill=orm(surface_roughness, surface_metal))
+        draw.polygon(polygon, fill=encode(surface_roughness, surface_metal))
     buffer = io.BytesIO()
     image.save(buffer, format='TGA')
     return buffer.getvalue()
@@ -53,18 +63,28 @@ materials = {
     'powerups/armor/armor_body': (512, 0.86, 0, []),
 }
 
-destination = Path(sys.argv[1])
+parser = argparse.ArgumentParser()
+parser.add_argument('destination', type=Path)
+parser.add_argument('--legacy', action='store_true', help='write RGB specular and alpha smoothness for r_pbr 0')
+args = parser.parse_args()
+destination = args.destination
+suffix, mode, encode = ('s', 'RGBA', legacy_specular) if args.legacy else ('orm', 'RGB', orm)
 with ZipFile(destination, 'x', ZIP_DEFLATED, compresslevel=9) as package:
     for material, settings in sorted(materials.items()):
-        member = ZipInfo(f'models/{material}_orm.tga', date_time=(2026, 12, 12, 0, 0, 0))
+        member = ZipInfo(f'models/{material}_{suffix}.tga', date_time=(2026, 12, 12, 0, 0, 0))
         member.compress_type = ZIP_DEFLATED
         member.external_attr = 0o100644 << 16
-        package.writestr(member, make_map(*settings))
+        package.writestr(member, make_map(*settings, mode, encode))
 
 with ZipFile(destination) as package:
     assert package.testzip() is None and len(package.namelist()) == len(materials)
     for material, (size, _, _, _) in materials.items():
-        image = Image.open(io.BytesIO(package.read(f'models/{material}_orm.tga')))
-        assert image.mode == 'RGB' and image.size == (size, size)
-        assert image.getextrema()[0] == (255, 255)
-print(f'{len(materials)} verified ORM maps in {destination.name}')
+        image = Image.open(io.BytesIO(package.read(f'models/{material}_{suffix}.tga')))
+        assert image.mode == mode and image.size == (size, size)
+        if args.legacy:
+            red, green, blue, smoothness = image.getextrema()
+            assert red == green == blue and 0 < red[0] <= red[1] <= 51
+            assert 0 < smoothness[0] <= smoothness[1] <= 153
+        else:
+            assert image.getextrema()[0] == (255, 255)
+print(f'{len(materials)} verified _{suffix} maps in {destination.name}')
