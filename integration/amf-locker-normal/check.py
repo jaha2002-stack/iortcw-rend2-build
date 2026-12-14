@@ -16,7 +16,7 @@ assert 'lightmap && shader.lightmapIndex >= 0' in function
 assert '!normalImg && tr.amfLockerNormalWorld && !r_pbr->integer' in function
 assert 'textures/props/lockers_c02' in function
 assert 'IMGTYPE_NORMAL, flags, GL_RGBA8' in image
-assert 'Com_BlockChecksum(rgba, sourceWidth * sourceHeight * 4) == checksum' in image
+assert 'R_IFLC_Hash(rgba, sourceWidth * sourceHeight * 4) == checksum' in image
 kernel = image[image.index('static int R_AmfSampleCoordinate'):image.index('image_t *R_GenerateAmfLockerNormal')]
 prefix = r'''
 #include <assert.h>
