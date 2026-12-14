@@ -1,8 +1,8 @@
-name: DarkWolf Rend2 AMF Locker Normal Test Win64
+name: DarkWolf Rend2 AMF Locker Strength Test Win64
 
 on:
   push:
-    branches: [test/dw-amf-locker-normal-20261214]
+    branches: [test/dw-amf-locker-depth-20261214]
     paths: ['.github/workflows/DW_AMF_LOCKER_NORMAL_WIN64.yml', 'integration/amf-locker-normal/**']
 
 permissions:
@@ -76,7 +76,7 @@ jobs:
           (cd dist && sha256sum -c SHA256SUMS.txt)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: DarkWolf_Rend2_AMF_V2A_Lockers_Test_Win64
+          name: DarkWolf_Rend2_AMF_V2A_Lockers_Strength_Test_Win64
           path: dist/*
           if-no-files-found: error
           retention-days: 90
@@ -86,3 +86,45 @@ jobs:
           name: AMF_Locker_Normal_Build_Log
           path: logs/win64.log
           if-no-files-found: ignore
+
+  publish:
+    needs: build
+    if: github.repository == 'jaha2002-stack/iortcw-rend2-build' && github.ref == 'refs/heads/test/dw-amf-locker-depth-20261214'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-amf-v2a-lockers-strength-test-20261214
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: DarkWolf_Rend2_AMF_V2A_Lockers_Strength_Test_Win64
+          path: dist
+      - name: Publish the checked Win64 prerelease
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          jq -e --arg sha "$GITHUB_SHA" --argjson run "$GITHUB_RUN_ID" \
+            '.test_commit==$sha and .test_run==$run and .base_run==48968270482' dist/TEST_MANIFEST.json
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --draft --prerelease --latest=false \
+              --title 'DarkWolf Rend2 — AMF V2A Locker Strength Test Win64' \
+              --notes-file dist/AMF_CHANGE_REPORT_RU.md
+          fi
+          id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -r --arg tag "$TAG" '.[]|select(.tag_name==$tag)|.id')"
+          test -n "$id"
+          api="repos/$GITHUB_REPOSITORY/releases/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha'
+          for file in dist/*; do
+            name="$(basename "$file")"
+            sum="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            if ! gh api "$api" | jq -e --arg name "$name" 'any(.assets[]; .name==$name)' >/dev/null; then
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "$file"
+            fi
+            gh api "$api" | jq -e --arg name "$name" --arg digest "$sum" '
+              any(.assets[]; .name==$name and .digest==$digest and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url

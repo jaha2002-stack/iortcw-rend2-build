@@ -16,8 +16,8 @@ BASE_COMMIT = '525801209a94196a1ff7051175147f4212f8acfe'
 BASE_ZIP = '4b782139915a8fbb786b3b2208528efa5a577720be12298181472c2016c95a05'
 BASE_INDEX = '11c134465d573255dc4d370ab67fd75400ac5c51d01e6f41231ac2dcdd2ead9a'
 SCOPE = {f'SP/code/rend2/{name}' for name in ('tr_bsp.c', 'tr_image.c', 'tr_init.c', 'tr_local.h', 'tr_shader.c')}
-NAME = 'DarkWolf_Rend2_AMF_V2A_Lockers_Test_Win64'
-SOURCE_NAME = 'DarkWolf_Rend2_AMF_V2A_Lockers_Exact_Source'
+NAME = 'DarkWolf_Rend2_AMF_V2A_Lockers_Strength_Test_Win64'
+SOURCE_NAME = 'DarkWolf_Rend2_AMF_V2A_Lockers_Strength_Exact_Source'
 RENDERER = 'renderer_sp_rend2_x64.dll'
 
 
@@ -52,7 +52,7 @@ def main():
     patch = (HERE / 'renderer.patch').read_bytes()
     exact['integration/amf-locker-normal/renderer.patch'] = patch
     exact['README_SOURCE_RU.md'] = (
-        f'AMF V2A Locker Normal Test. Run {os.environ["GITHUB_RUN_ID"]}, '
+        f'AMF V2A Locker Strength Test. Run {os.environ["GITHUB_RUN_ID"]}, '
         f'commit {os.environ["GITHUB_SHA"]}. Base Run {BASE_RUN}, commit {BASE_COMMIT}.\n'
     ).encode()
     exact['SOURCE_SHA256SUMS.txt'] = checksum_index(exact)
@@ -78,6 +78,7 @@ def main():
         'material_scope': {'map': 'escape1', 'shader': 'textures/props/lockers_c02', 'r_pbr': 0},
         'new_default': {'r_dwAmfLockerNormals': 0},
         'activation': 'latched, apply with vid_restart',
+        'intensity_modes': {'0': 'disabled', '1': 'same profile as 49264775400', '2': 'stronger bounded slopes'},
         'windows_gpu_performance_status': 'NOT_RUN',
     }
     files = {**base, **runtime}
@@ -87,7 +88,7 @@ def main():
     files['README_RU.md'] = (HERE / 'README_RU.md').read_bytes()
     files['AMF_CHANGE_REPORT_RU.md'] = files['README_RU.md']
     files['RUN_DARKWOLF_AMF_LOCKERS.bat'] = (HERE / 'RUN_DARKWOLF_AMF_LOCKERS.bat').read_bytes().replace(b'\n', b'\r\n')
-    for mode in ('ON', 'OFF'):
+    for mode in ('ON', 'OFF', 'STRONG', 'LOG'):
         cfg = f'DW_AMF_LOCKERS_{mode}.cfg'
         files[f'Main/{cfg}'] = (HERE / cfg).read_bytes()
     assert not any(Path(name).suffix.lower() in {'.pk3', '.pk4', '.bsp', '.ps1', '.log'} for name in files)
