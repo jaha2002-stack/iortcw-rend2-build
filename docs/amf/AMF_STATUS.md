@@ -12,6 +12,10 @@
 | [AMF_REGRESSION_MATRIX.md](AMF_REGRESSION_MATRIX.md) | Все 29 сценариев приёмки с текущими статусами |
 | [AMF_PERFORMANCE.md](AMF_PERFORMANCE.md) | План измерений владельца на Windows |
 
+## Пилот V2A
+
+Первый узкий A/B выбран по Windows-аудиту Escape1. [Шкафчики, реализация и проверки](AMF_V2A_LOCKERS.md).
+
 ## Воспроизведение
 
 Exact Source и ZIP берутся из [Clean Production](https://github.com/jaha2002-stack/iortcw-rend2-build/releases/tag/darkwolf-norway-railing-fog-clean-production-20261212). Для рабочего дерева `EXACT` проверить `sha256sum --quiet -c SOURCE_SHA256SUMS.txt` из его корня. В примере `ASSET_MAIN` — локальная папка loose ресурсов Escape1. Скрипт инвентаризации анализирует файлы непосредственно на диске. Имена PK3 указывает отдельно, их содержимое скрипт на V0 не сканирует. Для smoke нужны локальные Escape1 BSP/AAS, loose ресурсы и SDL с поддержкой offscreen OpenGL.
