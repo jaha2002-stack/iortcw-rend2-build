@@ -1,0 +1,256 @@
+diff --git a/SP/code/rend2/tr_bsp.c b/SP/code/rend2/tr_bsp.c
+index 631e78f..eb8fd71 100644
+--- a/SP/code/rend2/tr_bsp.c
++++ b/SP/code/rend2/tr_bsp.c
+@@ -2981,6 +2981,7 @@ void RE_LoadWorldMap( const char *name ) {
+ 
+ 	Q_strncpyz( s_worldData.baseName, COM_SkipPath( s_worldData.name ), sizeof( s_worldData.name ) );
+ 	COM_StripExtension(s_worldData.baseName, s_worldData.baseName, sizeof(s_worldData.baseName));
++	tr.amfWoodNormalWorld = r_dwAmfWoodNormals->integer && !Q_stricmp(s_worldData.baseName, "escape1");
+ 
+ 	startMarker = ri.Hunk_Alloc(0, h_low);
+ 	c_gridVerts = 0;
+diff --git a/SP/code/rend2/tr_image.c b/SP/code/rend2/tr_image.c
+index e882966..b5c6082 100644
+--- a/SP/code/rend2/tr_image.c
++++ b/SP/code/rend2/tr_image.c
+@@ -2732,6 +2732,150 @@ image_t	*R_FindImageFileExt( const char *name, imgType_t type, imgFlags_t flags,
+ }
+ 
+ 
++/* Keep these functions independent of image registration for filter tests. */
++static int R_AmfSampleCoordinate(int value, int size, qboolean clampEdges)
++{
++	return clampEdges ? CLAMP(value, 0, size - 1) : (value + size) % size;
++}
++
++static void R_AmfWoodNormalPixels(const float *luminance, byte *normal,
++	int width, int height, qboolean clampEdges)
++{
++	int x, y;
++
++	for (y = 0; y < height; ++y)
++	{
++		const float *above = luminance + width * R_AmfSampleCoordinate(y - 1, height, clampEdges);
++		const float *row = luminance + width * y;
++		const float *below = luminance + width * R_AmfSampleCoordinate(y + 1, height, clampEdges);
++		const float *aboveWide = luminance + width * R_AmfSampleCoordinate(y - 4, height, clampEdges);
++		const float *belowWide = luminance + width * R_AmfSampleCoordinate(y + 4, height, clampEdges);
++
++		for (x = 0; x < width; ++x, normal += 4)
++		{
++			int left = R_AmfSampleCoordinate(x - 1, width, clampEdges);
++			int right = R_AmfSampleCoordinate(x + 1, width, clampEdges);
++			int leftWide = R_AmfSampleCoordinate(x - 4, width, clampEdges);
++			int rightWide = R_AmfSampleCoordinate(x + 4, width, clampEdges);
++			float dx = above[left] - above[right] + 2.0f * (row[left] - row[right]) + below[left] - below[right];
++			float dy = above[left] - below[left] + 2.0f * (above[x] - below[x]) + above[right] - below[right];
++			vec3_t n;
++			float slopeSquared;
++
++			// Suppress gradual lighting changes and bound the combined tilt.
++			n[0] = 0.72f * (dx - (row[leftWide] - row[rightWide]));
++			n[1] = 0.72f * (dy - (aboveWide[x] - belowWide[x]));
++			n[2] = 0.0f;
++			slopeSquared = DotProduct(n, n);
++			if (slopeSquared > 0.36f * 0.36f)
++				VectorScale(n, 0.36f / sqrtf(slopeSquared), n);
++			n[2] = 1.0f;
++			VectorNormalize(n);
++			normal[0] = FloatToOffsetByte(n[0]);
++			normal[1] = FloatToOffsetByte(n[1]);
++			normal[2] = FloatToOffsetByte(n[2]);
++			normal[3] = 255;
++		}
++	}
++}
++
++// Average the full source footprint before estimating grain on dark wood.
++static void R_AmfWoodLuminance(const byte *rgba, int sourceWidth, int sourceHeight,
++	float *luminance, int width, int height)
++{
++	int x, y;
++
++	for (y = 0; y < height; ++y)
++	{
++		int firstY = y * sourceHeight / height;
++		int endY = (y + 1) * sourceHeight / height;
++		for (x = 0; x < width; ++x)
++		{
++			int firstX = x * sourceWidth / width;
++			int endX = (x + 1) * sourceWidth / width;
++			int sx, sy, sum = 0;
++			float luma;
++			for (sy = firstY; sy < endY; ++sy)
++				for (sx = firstX; sx < endX; ++sx)
++				{
++					const byte *sample = rgba + (sy * sourceWidth + sx) * 4;
++					sum += 3 * sample[0] + 6 * sample[1] + sample[2];
++				}
++			luma = sum / (2550.0f * (endX - firstX) * (endY - firstY));
++			*luminance++ = luma * (0.78f + 0.22f * luma);
++		}
++	}
++}
++
++image_t *R_GenerateAmfWoodNormal(const image_t *diffuse)
++{
++	char sourceName[MAX_QPATH], imageName[MAX_QPATH];
++	int width, height, sourceWidth, sourceHeight, mips, largestDimension, limitedDimension, pixels, start;
++	unsigned checksum;
++	GLenum format;
++	byte *rgba, *normal;
++	float *luminance;
++	imgFlags_t flags;
++
++	COM_StripExtension(diffuse->imgName, sourceName, sizeof(sourceName));
++	if (Q_stricmp(sourceName, "textures/castle_wood/cwood_c10") ||
++	    (diffuse->flags & (IMGFLAG_CUBEMAP | IMGFLAG_GENNORMALMAP)) ||
++	    tr.numImages >= MAX_DRAWIMAGES - 1)
++		return NULL;
++
++	if (tr.amfWoodDiffuse == diffuse)
++		return tr.amfWoodNormal;
++
++	// One source per map registration. Reuse it for different lightmap atlases.
++	if (tr.amfWoodDiffuse)
++		return NULL;
++
++	tr.amfWoodDiffuse = diffuse;
++	start = ri.Milliseconds();
++	R_LoadImage(diffuse->imgName, &rgba, &sourceWidth, &sourceHeight, &format, &mips);
++	if (!rgba)
++		return NULL;
++
++	if (format != GL_RGBA8 || sourceWidth != diffuse->width || sourceHeight != diffuse->height ||
++	    sourceWidth < 4 || sourceHeight < 4 || sourceWidth > 4096 || sourceHeight > 4096 ||
++	    RawImage_HasAlpha(rgba, sourceWidth * sourceHeight))
++	{
++		ri.Free(rgba);
++		return NULL;
++	}
++
++	largestDimension = MAX(sourceWidth, sourceHeight);
++	limitedDimension = MIN(512, largestDimension);
++	width = MAX(4, sourceWidth * limitedDimension / largestDimension);
++	height = MAX(4, sourceHeight * limitedDimension / largestDimension);
++	pixels = width * height;
++	luminance = malloc((sizeof(*luminance) + 4) * pixels);
++	if (!luminance)
++	{
++		ri.Free(rgba);
++		return NULL;
++	}
++	normal = (byte *)(luminance + pixels);
++
++	checksum = R_IFLC_Hash(rgba, sourceWidth * sourceHeight * 4);
++	R_AmfWoodLuminance(rgba, sourceWidth, sourceHeight, luminance, width, height);
++	flags = IMGFLAG_MIPMAP | IMGFLAG_NOLIGHTSCALE | IMGFLAG_NO_COMPRESSION |
++		(diffuse->flags & (IMGFLAG_CLAMPTOEDGE | IMGFLAG_PICMIP));
++	R_AmfWoodNormalPixels(luminance, normal, width, height, !!(flags & IMGFLAG_CLAMPTOEDGE));
++	if (R_IFLC_Hash(rgba, sourceWidth * sourceHeight * 4) == checksum)
++	{
++		Com_sprintf(imageName, sizeof(imageName), "*dwAmfWoodV1_%08x_%dx%d_%x",
++			checksum, width, height, (unsigned)flags);
++		tr.amfWoodNormal = R_CreateImage(imageName, normal, width, height, IMGTYPE_NORMAL, flags, GL_RGBA8);
++		ri.Printf(PRINT_ALL, "DW_AMF_WOOD_NORMAL profile=%d source=%s sourceChecksum=%08x size=%dx%d upload=%dx%d loadMs=%d\n",
++			r_dwAmfWoodNormals->integer, diffuse->imgName, checksum, sourceWidth, sourceHeight,
++			tr.amfWoodNormal->uploadWidth, tr.amfWoodNormal->uploadHeight, ri.Milliseconds() - start);
++	}
++	ri.Free(rgba);
++	free(luminance);
++	return tr.amfWoodNormal;
++}
++
+ image_t *R_FindImageFile( const char *name, imgType_t type, imgFlags_t flags ) {
+ 	return R_FindImageFileExt( name, type, flags, qfalse );
+ }
+diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+index 452781d..3e5f8ec 100644
+--- a/SP/code/rend2/tr_init.c
++++ b/SP/code/rend2/tr_init.c
+@@ -431,6 +431,7 @@ cvar_t *r_dwA2C;
+ cvar_t *r_dwAlphaCutoutEdgeFix;
+ cvar_t *r_dwWorldCutoutAA;
+ cvar_t *r_dwNorwayRailingFogFix;
++cvar_t *r_dwAmfWoodNormals;
+ cvar_t *r_dwLut;
+ cvar_t *r_dwLutStrength;
+ cvar_t *r_dwLutMode;
+@@ -2188,6 +2189,8 @@ void R_Register( void ) {
+ 	ri.Cvar_CheckRange(r_dwWorldCutoutAA, 0, 2, qtrue);
+ 	r_dwNorwayRailingFogFix = ri.Cvar_Get("r_dwNorwayRailingFogFix", "1", CVAR_TEMP);
+ 	ri.Cvar_CheckRange(r_dwNorwayRailingFogFix, 0, 1, qtrue);
++	r_dwAmfWoodNormals = ri.Cvar_Get("r_dwAmfWoodNormals", "0", CVAR_TEMP | CVAR_LATCH);
++	ri.Cvar_CheckRange(r_dwAmfWoodNormals, 0, 1, qtrue);
+ 	ri.Cvar_CheckRange(r_dwLut, 0, 1, qtrue);
+ 	ri.Cvar_CheckRange(r_dwLutStrength, 0.0f, 1.0f, qfalse);
+ 	ri.Cvar_CheckRange(r_dwLutMode, 0, 2, qtrue);
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index c77321a..a78cfa2 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -1847,6 +1847,9 @@ typedef struct {
+ 	int						frameSceneNum;	// zeroed at RE_BeginFrame
+ 
+ 	qboolean				worldMapLoaded;
++	qboolean                 amfWoodNormalWorld;
++	const image_t           *amfWoodDiffuse;
++	image_t                 *amfWoodNormal;
+ 	qboolean				worldDeluxeMapping;
+ 	vec2_t                  autoExposureMinMax;
+ 	vec3_t                  toneMinAvgMaxLevel;
+@@ -2259,6 +2262,7 @@ extern cvar_t *r_dwA2C;
+ extern cvar_t *r_dwAlphaCutoutEdgeFix;
+ extern cvar_t *r_dwWorldCutoutAA;
+ extern cvar_t *r_dwNorwayRailingFogFix;
++extern cvar_t *r_dwAmfWoodNormals;
+ extern cvar_t *r_dwLut;
+ extern cvar_t *r_dwLutStrength;
+ extern cvar_t *r_dwLutMode;
+@@ -2951,6 +2955,7 @@ void		R_UpdateSubImage( image_t *image, byte *pic, int x, int y, int width, int
+ 
+ void R_LoadImage( const char *name, byte **pic, int *width, int *height, GLenum *picFormat, int *numMips );
+ image_t		*R_FindImageFile( const char *name, imgType_t type, imgFlags_t flags );
++image_t *R_GenerateAmfWoodNormal(const image_t *diffuse);
+ /* DARKWOLF_ORIGINAL_TEXTURE_RESTORATION_V1 */
+ qboolean R_DWTextureRestoreBuild(image_t *source, image_t **outImage,
+                                  byte **outPixels, int *outWidth, int *outHeight);
+diff --git a/SP/code/rend2/tr_shader.c b/SP/code/rend2/tr_shader.c
+index 334e379..80821b4 100644
+--- a/SP/code/rend2/tr_shader.c
++++ b/SP/code/rend2/tr_shader.c
+@@ -3105,6 +3105,17 @@ static void CollapseStagesToLightall(shaderStage_t *diffuse,
+ 				normalImg = R_FindImageFile(normalName, IMGTYPE_NORMAL, normalFlags);
+ 			}
+ 
++			// The pilot is a fallback for one opaque lightmapped base stage.
++			if (!normalImg && tr.amfWoodNormalWorld && !r_pbr->integer &&
++			    lightmap && shader.lightmapIndex >= 0 && !tcgen &&
++			    diffuse->materialHeuristicClass == MATDBG_CLASS_WOOD &&
++			    !diffuse->bundle[0].numTexMods && diffuse->bundle[0].numImageAnimations <= 1 &&
++			    !(diffuse->stateBits & (GLS_ATEST_BITS | GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS)) &&
++			    !Q_stricmp(shader.name, "textures/castle_wood/cwood_c10"))
++			{
++				normalImg = R_GenerateAmfWoodNormal(diffuseImg);
++			}
++
+ 			if (normalImg)
+ 			{
+ 				diffuse->bundle[TB_NORMALMAP] = diffuse->bundle[0];
+@@ -4763,6 +4774,15 @@ void R_PbrMaterialAudit_f(void)
+ 			parallax ? 1 : 0,
+ 			stage->normalScale[3],
+ 			pomActive ? "ACTIVE" : "INACTIVE");
++
++		if (normalImage && normalImage == tr.amfWoodNormal)
++		{
++			ri.Printf(PRINT_ALL,
++				"[DW_AMF_WOOD_AUDIT] profile=%d map=%s normalScale=%.3f,%.3f deluxe=%s specularSource=%d\n",
++				r_dwAmfWoodNormals->integer, tr.world ? tr.world->baseName : "<none>",
++				stage->normalScale[0], stage->normalScale[1],
++				R_PbrAuditImageName(stage, TB_DELUXEMAP), stage->materialSpecularSource);
++		}
+ 	}
+ 
+ 	if (lightallCount == 0)
