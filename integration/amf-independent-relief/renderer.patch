@@ -1,0 +1,494 @@
+diff --git a/SP/code/rend2/glsl/lightall_fp.glsl b/SP/code/rend2/glsl/lightall_fp.glsl
+index d2c115f..f8f3f00 100644
+--- a/SP/code/rend2/glsl/lightall_fp.glsl
++++ b/SP/code/rend2/glsl/lightall_fp.glsl
+@@ -390,10 +390,33 @@ float RayIntersectDisplaceMap(vec2 dp, vec2 ds, sampler2D normalMap)
+ }
+ 
+ 
+-#if defined(USE_PBR_PHYSICAL_RELIEF_V32)
++#endif // USE_PARALLAXMAP legacy depth and tracing
++
++#if defined(USE_PBR_PHYSICAL_RELIEF_V32) || defined(USE_DW_INDEPENDENT_RELIEF)
++#if defined(USE_DW_INDEPENDENT_RELIEF)
++#define DW_POM_LOOP_CAP DW_POM_MAX_LAYERS
++#define DW_POM_REFINE_CAP DW_POM_REFINE_STEPS
++#define DW_POM_MAX_OFFSET 0.045
++#define DW_POM_DEPTH_SCALE 1.0
++#define DW_POM_GRAZING_FADE_START 0.18
++#define DW_POM_GRAZING_FADE_END 0.46
++
++float DW_IndependentDepth(sampler2D normalMap, vec2 uv, vec2 uvDx, vec2 uvDy)
++{
++	vec4 sampleValue = textureGrad(normalMap, uv, uvDx, uvDy);
++#if defined(SWIZZLE_NORMALMAP)
++	return 1.0 - sampleValue.r;
++#else
++	return 1.0 - sampleValue.a;
++#endif
++}
++#define DW_POM_SAMPLE(uv) DW_IndependentDepth(normalMap, uv, uvDx, uvDy)
++#else
+ #define DW_POM_LOOP_CAP 64
+ #define DW_POM_REFINE_CAP 8
+ #define DW_POM_SHADOW_CAP 24
++#define DW_POM_SAMPLE(uv) SampleDepth(normalMap, uv)
++#endif
+ 
+ vec2 DW_ClampPomVector(vec2 v)
+ {
+@@ -403,8 +426,21 @@ vec2 DW_ClampPomVector(vec2 v)
+ 	return v;
+ }
+ 
+-vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out float hitDepth)
++vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out float hitDepth
++#if defined(USE_DW_INDEPENDENT_RELIEF)
++	, vec2 uvDx, vec2 uvDy
++#endif
++)
+ {
++#if defined(USE_DW_INDEPENDENT_RELIEF)
++	// A signed front-face check also rejects invalid/NaN view directions.
++	if (!(viewTS.z > DW_POM_GRAZING_FADE_START) || !(u_NormalScale.a > 0.0) ||
++	    !(dot(viewTS, viewTS) < 4.0))
++	{
++		hitDepth = 0.0;
++		return baseUv;
++	}
++#endif
+ 	float vz = max(abs(viewTS.z), 0.12);
+ 	float NoV = clamp(vz, 0.0, 1.0);
+ 	float layerCountF = mix(float(DW_POM_MAX_LAYERS), float(DW_POM_MIN_LAYERS), NoV);
+@@ -420,6 +456,13 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
+ 	grazingFade = grazingFade * grazingFade * (3.0 - 2.0 * grazingFade);
+ 
+ 	vec2 totalOffset = DW_ClampPomVector((-viewTS.xy / vz) * materialDepth * grazingFade);
++#if defined(USE_DW_INDEPENDENT_RELIEF)
++	if (dot(totalOffset, totalOffset) < 1.0e-10)
++	{
++		hitDepth = 0.0;
++		return baseUv;
++	}
++#endif
+ 	vec2 deltaUv = totalOffset / float(layerCount);
+ 	float deltaDepth = 1.0 / float(layerCount);
+ 
+@@ -427,7 +470,7 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
+ 	vec2 previousUv = baseUv;
+ 	float currentDepth = 0.0;
+ 	float previousDepth = 0.0;
+-	float currentMapDepth = SampleDepth(normalMap, currentUv);
++	float currentMapDepth = DW_POM_SAMPLE(currentUv);
+ 	float previousMapDepth = currentMapDepth;
+ 
+ 	for (int i = 0; i < DW_POM_LOOP_CAP; ++i)
+@@ -441,7 +484,7 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
+ 
+ 		currentUv += deltaUv;
+ 		currentDepth += deltaDepth;
+-		currentMapDepth = SampleDepth(normalMap, currentUv);
++		currentMapDepth = DW_POM_SAMPLE(currentUv);
+ 	}
+ 
+ 	// If the first sample already lies inside the surface, keep the base UV.
+@@ -464,7 +507,7 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
+ 
+ 		vec2 midUv = (lowUv + highUv) * 0.5;
+ 		float midDepth = (lowDepth + highDepth) * 0.5;
+-		float mapDepth = SampleDepth(normalMap, midUv);
++		float mapDepth = DW_POM_SAMPLE(midUv);
+ 
+ 		if (midDepth >= mapDepth)
+ 		{
+@@ -480,8 +523,8 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
+ 
+ 	// One secant-style interpolation inside the refined bracket reduces stair-step
+ 	// swimming without adding more texture fetches.
+-	float lowMap = SampleDepth(normalMap, lowUv);
+-	float highMap = SampleDepth(normalMap, highUv);
++	float lowMap = DW_POM_SAMPLE(lowUv);
++	float highMap = DW_POM_SAMPLE(highUv);
+ 	float fLow = lowMap - lowDepth;
+ 	float fHigh = highMap - highDepth;
+ 	float denom = fLow - fHigh;
+@@ -491,6 +534,8 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
+ 	return mix(lowUv, highUv, w);
+ }
+ 
++#undef DW_POM_SAMPLE
++#if !defined(USE_DW_INDEPENDENT_RELIEF)
+ float DW_PomSelfShadow(vec2 uv, float hitDepth, vec3 lightTS, sampler2D normalMap)
+ {
+ 	if (hitDepth <= 0.001 || lightTS.z <= 0.08)
+@@ -526,7 +571,9 @@ float DW_PomSelfShadow(vec2 uv, float hitDepth, vec3 lightTS, sampler2D normalMa
+ 	return visibility;
+ }
+ #endif
++#endif
+ 
++#if defined(USE_PARALLAXMAP)
+ float LightRay(vec2 dp, vec2 ds, sampler2D normalMap)
+ {
+ 	const int linearSearchSteps = 16;
+@@ -779,6 +826,22 @@ void main()
+ 
+ 	vec2 texCoords = var_TexCoords.xy;
+ 
++#if defined(USE_DW_INDEPENDENT_RELIEF)
++	// Calculate base derivatives before the variable-length height trace.
++	vec2 reliefUvDx = dFdx(texCoords);
++	vec2 reliefUvDy = dFdy(texCoords);
++	vec3 offsetDir = E * tangentToWorld;
++	float determinant = dot(cross(var_Tangent.xyz, var_Bitangent.xyz), surfNormal);
++	if (abs(determinant) > 0.15)
++	{
++		float hitDepth;
++		texCoords = DW_ParallaxOcclusionMap(texCoords, offsetDir, u_NormalMap, hitDepth, reliefUvDx, reliefUvDy);
++	}
++	#define DW_MATERIAL_SAMPLE(map, uv) textureGrad(map, uv, reliefUvDx, reliefUvDy)
++#else
++	#define DW_MATERIAL_SAMPLE(map, uv) texture2D(map, uv)
++#endif
++
+ #if defined(USE_PARALLAXMAP)
+   #if defined(USE_PBR_PHYSICAL_RELIEF_V32)
+ 	vec3 offsetDir = E * tangentToWorld;
+@@ -791,7 +854,7 @@ void main()
+   #endif
+ #endif
+ 
+-	vec4 diffuse = texture2D(u_DiffuseMap, texCoords);
++	vec4 diffuse = DW_MATERIAL_SAMPLE(u_DiffuseMap, texCoords);
+ 	
+ 	float alpha = diffuse.a * var_Color.a;
+ 	if (u_AlphaTest == 1)
+@@ -884,9 +947,9 @@ void main()
+ 
+   #if defined(USE_NORMALMAP)
+     #if defined(SWIZZLE_NORMALMAP)
+-	N.xy = texture2D(u_NormalMap, texCoords).ag - vec2(0.5);
++	N.xy = DW_MATERIAL_SAMPLE(u_NormalMap, texCoords).ag - vec2(0.5);
+     #else
+-	N.xy = texture2D(u_NormalMap, texCoords).rg - vec2(0.5);
++	N.xy = DW_MATERIAL_SAMPLE(u_NormalMap, texCoords).rg - vec2(0.5);
+     #endif
+ 	N.xy *= u_NormalScale.xy;
+ 	N.z = sqrt(clamp((0.25 - N.x * N.x) - N.y * N.y, 0.0, 1.0));
+@@ -978,7 +1041,7 @@ void main()
+ 	NH = clamp(dot(N, H), 0.0, 1.0);
+ 
+   #if defined(USE_SPECULARMAP)
+-	vec4 specularSample = texture2D(u_SpecularMap, texCoords);
++	vec4 specularSample = DW_MATERIAL_SAMPLE(u_SpecularMap, texCoords);
+   #else
+ 	vec4 specularSample = vec4(1.0);
+   #endif
+diff --git a/SP/code/rend2/tr_glsl.c b/SP/code/rend2/tr_glsl.c
+index c79409c..3e5c152 100644
+--- a/SP/code/rend2/tr_glsl.c
++++ b/SP/code/rend2/tr_glsl.c
+@@ -1310,9 +1310,23 @@ void GLSL_InitGPUShaders(void)
+ 	for (i = 0; i < LIGHTDEF_COUNT; i++)
+ 	{
+ 		int lightType = i & LIGHTDEF_LIGHTTYPE_MASK;
++		qboolean independentRelief = (i & LIGHTDEF_USE_INDEPENDENT_RELIEF) != 0;
+ 		qboolean fastLight = !(r_normalMapping->integer || r_specularMapping->integer)
+ 			&& !(r_dlightMode->integer >= 2 && lightType == LIGHTDEF_USE_LIGHT_VECTOR);
+ 
++		// Only the static world lightmap (with optional sun) and point-light programs
++		// can use the experimental bit. Historical shader indices are unchanged.
++		if (independentRelief &&
++		    (!r_dwAmfRelief->integer || !r_dwAmfReliefMaterial->string[0] ||
++		     r_pbr->integer || !r_normalMapping->integer || r_externalGLSL->integer ||
++		     (glRefConfig.glslMajorVersion == 1 && glRefConfig.glslMinorVersion < 30) ||
++		     (i & (LIGHTDEF_ENTITY_VERTEX_ANIMATION | LIGHTDEF_ENTITY_BONE_ANIMATION |
++		           LIGHTDEF_USE_TCGEN_AND_TCMOD | LIGHTDEF_USE_PARALLAXMAP)) ||
++		     (lightType != LIGHTDEF_USE_LIGHTMAP && lightType != LIGHTDEF_USE_LIGHT_VECTOR) ||
++		     (lightType == LIGHTDEF_USE_LIGHT_VECTOR &&
++		      (!r_dlightMode->integer || (i & LIGHTDEF_USE_SHADOWMAP)))))
++			continue;
++
+ 		// skip impossible combos
+ 		if ((i & LIGHTDEF_USE_PARALLAXMAP) && !r_parallaxMapping->integer)
+ 			continue;
+@@ -1378,6 +1392,14 @@ void GLSL_InitGPUShaders(void)
+ 
+ 				attribs |= ATTR_TANGENT;
+ 
++				if (independentRelief)
++				{
++					Q_strcat(extradefines, sizeof(extradefines), "#define USE_DW_INDEPENDENT_RELIEF\n");
++					Q_strcat(extradefines, sizeof(extradefines), r_dwAmfRelief->integer == 1
++						? "#define DW_POM_MIN_LAYERS 8\n#define DW_POM_MAX_LAYERS 16\n#define DW_POM_REFINE_STEPS 2\n"
++						: "#define DW_POM_MIN_LAYERS 12\n#define DW_POM_MAX_LAYERS 24\n#define DW_POM_REFINE_STEPS 3\n");
++				}
++
+ 				if ((i & LIGHTDEF_USE_PARALLAXMAP) && !(i & LIGHTDEF_ENTITY_VERTEX_ANIMATION) && !(i & LIGHTDEF_ENTITY_BONE_ANIMATION) && r_parallaxMapping->integer)
+ 				{
+ 					Q_strcat(extradefines, 1024, "#define USE_PARALLAXMAP\n");
+@@ -1480,8 +1502,14 @@ void GLSL_InitGPUShaders(void)
+ 		if (dwMsaaCentroid & 1)
+ 			Q_strcat(extradefines, 1024, "#define DW_MSAA_CENTROID\n");
+ 
+-		if (!GLSL_InitGPUShader(&tr.lightallShader[i], "lightall", attribs, qtrue, extradefines, qtrue, fallbackShader_lightall_vp, fallbackShader_lightall_fp))
++		if (!GLSL_InitGPUShaderInternal(&tr.lightallShader[i], "lightall", attribs, qtrue,
++			extradefines, qtrue, fallbackShader_lightall_vp, fallbackShader_lightall_fp, independentRelief))
+ 		{
++			if (independentRelief)
++			{
++				ri.Printf(PRINT_WARNING, "AMF_RELIEF_PROGRAM fallback for index=0x%x\n", i);
++				continue;
++			}
+ 			ri.Error(ERR_FATAL, "Could not load lightall shader!");
+ 		}
+ 
+diff --git a/SP/code/rend2/tr_image.c b/SP/code/rend2/tr_image.c
+index e882966..d3ebdd2 100644
+--- a/SP/code/rend2/tr_image.c
++++ b/SP/code/rend2/tr_image.c
+@@ -2732,6 +2732,79 @@ image_t	*R_FindImageFileExt( const char *name, imgType_t type, imgFlags_t flags,
+ }
+ 
+ 
++// A separately named, explicitly selected pilot image. Keep height in RGBA8
++// even when legacy parallax is zero or the driver's preferred normal format is RGTC.
++image_t *R_FindAmfReliefImage(const image_t *diffuse)
++{
++	char root[MAX_QPATH], name[MAX_QPATH];
++	const char *suffix = "_amf_nh.tga";
++	byte *pixels;
++	void *file;
++	const byte *header;
++	int width = 0, height = 0, length, i, lo = 255, hi = 0;
++	qboolean supported = qfalse;
++	image_t *image;
++	imgFlags_t flags = IMGFLAG_MIPMAP | IMGFLAG_NOLIGHTSCALE | IMGFLAG_NO_COMPRESSION |
++		(diffuse->flags & (IMGFLAG_PICMIP | IMGFLAG_CLAMPTOEDGE));
++
++	COM_StripExtension(diffuse->imgName, root, sizeof(root));
++	if (strlen(root) + strlen(suffix) >= sizeof(name) || tr.numImages >= MAX_DRAWIMAGES - 1)
++		return NULL;
++	Com_sprintf(name, sizeof(name), "%s%s", root, suffix);
++	for (image = hashTable[generateHashValue(name)]; image; image = image->next)
++	{
++		if (!Q_stricmp(image->imgName, name))
++			return image->type == IMGTYPE_NORMALHEIGHT && image->internalFormat == GL_RGBA8 &&
++			       image->flags == flags ? image : NULL;
++	}
++
++	// Validate the deliberately narrow 32-bit, uncompressed sidecar format
++	// before calling the shared loader, whose malformed-input errors abort the map.
++	length = ri.FS_ReadFile(name, &file);
++	if (!file)
++	{
++		ri.Printf(PRINT_ALL, "AMF_RELIEF_ASSET missing: %s\n", name);
++		return NULL;
++	}
++	header = file;
++	if (length >= 18 && header[1] == 0 && header[2] == 2 && header[16] == 32 &&
++	    (header[17] & ~0x20) == 8)
++	{
++		width = header[12] + 256 * header[13];
++		height = header[14] + 256 * header[15];
++		supported = width >= 8 && width <= 1024 && height >= 8 && height <= 1024 &&
++			!(width & (width - 1)) && !(height & (height - 1)) &&
++			(int64_t)width * diffuse->height == (int64_t)height * diffuse->width &&
++			length >= 18 + header[0] + width * height * 4;
++	}
++	ri.FS_FreeFile(file);
++	if (!supported)
++	{
++		ri.Printf(PRINT_WARNING, "AMF_RELIEF_ASSET rejected TGA layout or dimensions: %s\n", name);
++		return NULL;
++	}
++
++	R_LoadTGA(name, &pixels, &width, &height);
++	if (!pixels)
++		return NULL;
++	for (i = 0; i < width * height; ++i)
++	{
++		lo = MIN(lo, pixels[i * 4 + 3]);
++		hi = MAX(hi, pixels[i * 4 + 3]);
++	}
++
++	image = NULL;
++	if (hi - lo >= 8)
++		image = R_CreateImage(name, pixels, width, height, IMGTYPE_NORMALHEIGHT, flags, GL_RGBA8);
++	ri.Free(pixels);
++	if (image)
++		ri.Printf(PRINT_ALL, "AMF_RELIEF_ASSET %s alpha=%d..%d size=%dx%d upload=%dx%d\n",
++			name, lo, hi, width, height, image->uploadWidth, image->uploadHeight);
++	else
++		ri.Printf(PRINT_WARNING, "AMF_RELIEF_ASSET rejected dimensions or height: %s\n", name);
++	return image;
++}
++
+ image_t *R_FindImageFile( const char *name, imgType_t type, imgFlags_t flags ) {
+ 	return R_FindImageFileExt( name, type, flags, qfalse );
+ }
+diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+index 452781d..5920241 100644
+--- a/SP/code/rend2/tr_init.c
++++ b/SP/code/rend2/tr_init.c
+@@ -431,6 +431,8 @@ cvar_t *r_dwA2C;
+ cvar_t *r_dwAlphaCutoutEdgeFix;
+ cvar_t *r_dwWorldCutoutAA;
+ cvar_t *r_dwNorwayRailingFogFix;
++cvar_t *r_dwAmfRelief;
++cvar_t *r_dwAmfReliefMaterial;
+ cvar_t *r_dwLut;
+ cvar_t *r_dwLutStrength;
+ cvar_t *r_dwLutMode;
+@@ -2188,6 +2190,9 @@ void R_Register( void ) {
+ 	ri.Cvar_CheckRange(r_dwWorldCutoutAA, 0, 2, qtrue);
+ 	r_dwNorwayRailingFogFix = ri.Cvar_Get("r_dwNorwayRailingFogFix", "1", CVAR_TEMP);
+ 	ri.Cvar_CheckRange(r_dwNorwayRailingFogFix, 0, 1, qtrue);
++	r_dwAmfRelief = ri.Cvar_Get("r_dwAmfRelief", "0", CVAR_TEMP | CVAR_LATCH);
++	ri.Cvar_CheckRange(r_dwAmfRelief, 0, 2, qtrue);
++	r_dwAmfReliefMaterial = ri.Cvar_Get("r_dwAmfReliefMaterial", "", CVAR_TEMP | CVAR_LATCH);
+ 	ri.Cvar_CheckRange(r_dwLut, 0, 1, qtrue);
+ 	ri.Cvar_CheckRange(r_dwLutStrength, 0.0f, 1.0f, qfalse);
+ 	ri.Cvar_CheckRange(r_dwLutMode, 0, 2, qtrue);
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index c77321a..352936a 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -815,8 +815,9 @@ enum
+ 	LIGHTDEF_USE_PARALLAXMAP     = 0x0010,
+ 	LIGHTDEF_USE_SHADOWMAP       = 0x0020,
+ 	LIGHTDEF_ENTITY_BONE_ANIMATION = 0x0040,
+-	LIGHTDEF_ALL                 = 0x007F,
+-	LIGHTDEF_COUNT               = 0x0080
++	LIGHTDEF_USE_INDEPENDENT_RELIEF = 0x0080,
++	LIGHTDEF_ALL                 = 0x00FF,
++	LIGHTDEF_COUNT               = 0x0100
+ };
+ 
+ enum
+@@ -1968,6 +1969,7 @@ typedef struct {
+ 	shaderProgram_t fogShader[FOGDEF_COUNT];
+ 	shaderProgram_t dlightShader[DLIGHTDEF_COUNT];
+ 	shaderProgram_t lightallShader[LIGHTDEF_COUNT];
++	qboolean amfReliefDrawReported[2];
+ 	shaderProgram_t shadowmapShader[SHADOWMAPDEF_COUNT];
+ 	shaderProgram_t pshadowShader;
+ 	shaderProgram_t down4xShader;
+@@ -2259,6 +2261,8 @@ extern cvar_t *r_dwA2C;
+ extern cvar_t *r_dwAlphaCutoutEdgeFix;
+ extern cvar_t *r_dwWorldCutoutAA;
+ extern cvar_t *r_dwNorwayRailingFogFix;
++extern cvar_t *r_dwAmfRelief;
++extern cvar_t *r_dwAmfReliefMaterial;
+ extern cvar_t *r_dwLut;
+ extern cvar_t *r_dwLutStrength;
+ extern cvar_t *r_dwLutMode;
+@@ -2951,6 +2955,7 @@ void		R_UpdateSubImage( image_t *image, byte *pic, int x, int y, int width, int
+ 
+ void R_LoadImage( const char *name, byte **pic, int *width, int *height, GLenum *picFormat, int *numMips );
+ image_t		*R_FindImageFile( const char *name, imgType_t type, imgFlags_t flags );
++image_t *R_FindAmfReliefImage(const image_t *diffuse);
+ /* DARKWOLF_ORIGINAL_TEXTURE_RESTORATION_V1 */
+ qboolean R_DWTextureRestoreBuild(image_t *source, image_t **outImage,
+                                  byte **outPixels, int *outWidth, int *outHeight);
+diff --git a/SP/code/rend2/tr_shade.c b/SP/code/rend2/tr_shade.c
+index 1ad2b23..20c6eac 100644
+--- a/SP/code/rend2/tr_shade.c
++++ b/SP/code/rend2/tr_shade.c
+@@ -896,6 +896,28 @@ static void ComputeFogColorMask( shaderStage_t *pStage, vec4_t fogColorMask )
+ }
+ 
+ 
++// Resolve after adding the pass-specific bits. An unavailable optional shader
++// or any auxiliary view falls back to normal-only with the original lighting.
++static int RB_ResolveAmfReliefIndex(int index, qboolean pointLight)
++{
++	if (!(index & LIGHTDEF_USE_INDEPENDENT_RELIEF))
++		return index;
++	if (!tr.lightallShader[index].program || backEnd.currentEntity != &tr.worldEntity ||
++	    backEnd.projection2D || backEnd.depthFill || backEnd.ssgiEntityDepthFill ||
++	    backEnd.viewParms.isPortal || backEnd.viewParms.targetFbo ||
++	    (backEnd.viewParms.flags & (VPF_SHADOWMAP | VPF_DEPTHSHADOW | VPF_ORTHOGRAPHIC)) ||
++	    (backEnd.refdef.rdflags & (RDF_NOWORLDMODEL | RDF_SKYBOXPORTAL | RDF_DRAWINGSKY)))
++		return index & ~LIGHTDEF_USE_INDEPENDENT_RELIEF;
++
++	if (!tr.amfReliefDrawReported[pointLight])
++	{
++		tr.amfReliefDrawReported[pointLight] = qtrue;
++		ri.Printf(PRINT_ALL, "AMF_RELIEF_DRAW pass=%s shader=%s index=0x%x\n",
++			pointLight ? "point" : "world", tess.shader->name, index);
++	}
++	return index;
++}
++
+ static void ForwardDlight( void ) {
+ 	int		l;
+ 	//vec3_t	origin;
+@@ -945,7 +967,7 @@ static void ForwardDlight( void ) {
+ 			index &= ~(LIGHTDEF_LIGHTTYPE_MASK | LIGHTDEF_USE_SHADOWMAP);
+ 			index |= LIGHTDEF_USE_LIGHT_VECTOR;
+ 
+-			sp = &tr.lightallShader[index];
++			sp = &tr.lightallShader[RB_ResolveAmfReliefIndex(index, qtrue)];
+ 		}
+ 
+ 		backEnd.pc.c_lightallDraws++;
+@@ -2092,7 +2114,7 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
+ 				index = LIGHTDEF_USE_TCGEN_AND_TCMOD;
+ 			}
+ 
+-			sp = &pStage->glslShaderGroup[index];
++			sp = &pStage->glslShaderGroup[RB_ResolveAmfReliefIndex(index, qfalse)];
+ 
+ 			backEnd.pc.c_lightallDraws++;
+ 		}
+diff --git a/SP/code/rend2/tr_shader.c b/SP/code/rend2/tr_shader.c
+index 334e379..7a656db 100644
+--- a/SP/code/rend2/tr_shader.c
++++ b/SP/code/rend2/tr_shader.c
+@@ -3119,6 +3119,34 @@ static void CollapseStagesToLightall(shaderStage_t *diffuse,
+ 		}
+ 	}
+ 
++	// Match one explicitly selected, opaque, lightmapped material. Mode 0 with
++	// the test material selected supplies the same normal map for A/B.
++	if (!r_pbr->integer && r_normalMapping->integer && r_dwAmfReliefMaterial->string[0] &&
++	    !Q_stricmp(shader.name, r_dwAmfReliefMaterial->string) && lightmap &&
++	    shader.lightmapIndex >= 0 && !shader.isSky && !shader.isPortal &&
++	    !shader.polygonOffset && !shader.numDeforms && shader.cullType == CT_FRONT_SIDED &&
++	    shader.sort <= SS_OPAQUE && !tcgen && !diffuse->bundle[0].numTexMods &&
++	    diffuse->bundle[0].numImageAnimations <= 1 && diffuse->bundle[0].image[0] &&
++	    !diffuse->bundle[TB_NORMALMAP].image[0] &&
++	    !(diffuse->stateBits & (GLS_ATEST_BITS | GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS)) &&
++	    !(shader.contentFlags & (CONTENTS_WATER | CONTENTS_SLIME | CONTENTS_LAVA | CONTENTS_FOG | CONTENTS_TRANSLUCENT)))
++	{
++		image_t *heightImage = R_FindAmfReliefImage(diffuse->bundle[0].image[0]);
++		if (heightImage)
++		{
++			const int relief = LIGHTDEF_USE_INDEPENDENT_RELIEF;
++			diffuse->bundle[TB_NORMALMAP] = diffuse->bundle[0];
++			diffuse->bundle[TB_NORMALMAP].numImageAnimations = 0;
++			diffuse->bundle[TB_NORMALMAP].image[0] = heightImage;
++			VectorSet4(diffuse->normalScale, r_baseNormalX->value, r_baseNormalY->value, 1.0f, 0.055f);
++			if (tr.lightallShader[LIGHTDEF_USE_LIGHTMAP | relief].program &&
++			    (!r_sunlightMode->integer ||
++			     tr.lightallShader[LIGHTDEF_USE_LIGHTMAP | LIGHTDEF_USE_SHADOWMAP | relief].program) &&
++			    (!r_dlightMode->integer || tr.lightallShader[LIGHTDEF_USE_LIGHT_VECTOR | relief].program))
++				defs |= relief;
++		}
++	}
++
+ 	if (r_specularMapping->integer)
+ 	{
+ 		image_t *diffuseImg;
+@@ -4763,6 +4791,10 @@ void R_PbrMaterialAudit_f(void)
+ 			parallax ? 1 : 0,
+ 			stage->normalScale[3],
+ 			pomActive ? "ACTIVE" : "INACTIVE");
++		if (!Q_stricmp(sh->name, r_dwAmfReliefMaterial->string))
++			ri.Printf(PRINT_ALL, "[AMF_RELIEF_AUDIT] independent=%d mode=%d height=%s legacyParallax=%d\n",
++				lightall && (stage->glslShaderIndex & LIGHTDEF_USE_INDEPENDENT_RELIEF) ? 1 : 0,
++				r_dwAmfRelief->integer, R_PbrAuditImageName(stage, TB_NORMALMAP), parallax ? 1 : 0);
+ 	}
+ 
+ 	if (lightallCount == 0)
