@@ -22,11 +22,11 @@ SCOPE = {f'SP/code/rend2/{name}' for name in (
     'tr_glsl.c', 'tr_image.c', 'tr_init.c', 'tr_local.h', 'tr_shade.c',
     'tr_shader.c', 'glsl/lightall_fp.glsl'
 )}
-NAME = 'DarkWolf_Rend2_AMF_V3A_Independent_POM_Test_Win64'
-SOURCE_NAME = 'DarkWolf_Rend2_AMF_V3A_Independent_POM_Exact_Source'
+NAME = 'DarkWolf_Rend2_AMF_V3A1_Independent_POM_Test_Win64'
+SOURCE_NAME = 'DarkWolf_Rend2_AMF_V3A1_Independent_POM_Exact_Source'
 RENDERER = 'renderer_sp_rend2_x64.dll'
-PK3 = 'zzzzzzzz_amf_v3a_cathedrale.pk3'
-HEIGHT = 'textures/cathedrale_wall/cathedrale_c06dm_amf_nh.tga'
+PK3 = 'zzzzzzzz_amf_v3a1_cathedrale.pk3'
+HEIGHT = 'textures/cathedrale_wall/cathedrale_c06dm_amf_v3a1_nh.tga'
 
 
 def main():
@@ -61,7 +61,7 @@ def main():
     for script in ('renderer.patch', 'make-masonry.py', 'check.py'):
         exact[f'integration/amf-independent-relief/{script}'] = (HERE / script).read_bytes()
     exact['README_SOURCE_RU.md'] = (
-        f'AMF V3A Independent POM Test. Run {os.environ["GITHUB_RUN_ID"]}, '
+        f'AMF V3A.1 Independent POM Test. Run {os.environ["GITHUB_RUN_ID"]}, '
         f'commit {os.environ["GITHUB_SHA"]}. Base Run {BASE_RUN}, commit {BASE_COMMIT}.\n'
     ).encode()
     exact['SOURCE_SHA256SUMS.txt'] = checksum_index(exact)
@@ -75,7 +75,7 @@ def main():
         height = pk3.read(HEIGHT)
         assert unpack_from('<HHBB', height, 12) == (1024, 1024, 32, 40)
         assert len(height) == 18 + 4 * 1024 * 1024
-        assert (min(height[21::4]), max(height[21::4])) == (107, 255)
+        assert (min(height[21::4]), max(height[21::4])) == (176, 255)
 
     manifest = {
         'status': 'WAITING_FOR_HARDWARE_VALIDATION',
@@ -97,6 +97,8 @@ def main():
         'r_pbr_required': 0,
         'new_defaults': {'r_dwAmfRelief': 0, 'r_dwAmfReliefMaterial': ''},
         'activation': 'latched, apply with vid_restart',
+        'supersedes_test_run': 49481250982,
+        'trace_limits': {'uv': 0.010, 'projected_pixels': 18, 'height_slope_product': 0.35},
         'sidecar': {'file': f'AMF_ASSETS/{PK3}', 'entry': HEIGHT, 'sha256': digest(sidecar)},
         'mode_layers': {'low': [8, 16, 2], 'balanced': [12, 24, 3]},
         'windows_gpu_performance_status': 'NOT_RUN',
@@ -109,7 +111,7 @@ def main():
     files['AMF_CHANGE_REPORT_RU.md'] = (HERE.parent.parent / 'docs/amf/AMF_V3A_RELIEF.md').read_bytes()
     files[f'AMF_ASSETS/{PK3}'] = sidecar
     files['RUN_DARKWOLF_AMF_RELIEF.bat'] = (HERE / 'RUN_DARKWOLF_AMF_RELIEF.bat').read_bytes().replace(b'\n', b'\r\n')
-    for mode in ('LOW', 'BALANCED', 'OFF', 'LOG'):
+    for mode in ('LOW', 'BALANCED', 'OFF', 'STOCK', 'LOG'):
         cfg = f'DW_AMF_RELIEF_{mode}.cfg'
         files[f'Main/{cfg}'] = (HERE / cfg).read_bytes()
     game_payloads = {name for name in files if Path(name).suffix.lower() in {'.pk3', '.pk4', '.bsp'}}

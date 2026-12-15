@@ -13,7 +13,7 @@ import numpy as np
 SIZE = 1024
 GRID = 760
 SCALE = SIZE / GRID
-ROOT = 'textures/cathedrale_wall/cathedrale_c06dm_amf_nh.tga'
+ROOT = 'textures/cathedrale_wall/cathedrale_c06dm_amf_v3a1_nh.tga'
 HORIZONTAL = (
     ((0, 1), (91, 3), (202, 4), (331, 2), (500, 1), (665, 0), (760, 1)),
     ((0, 77), (89, 77), (161, 76), (250, 78), (306, 81), (403, 80), (476, 80), (575, 81), (669, 80), (760, 77)),
@@ -67,16 +67,22 @@ def distances(paths, radius):
 
 
 def tga():
-    dist = distances((*HORIZONTAL, *VERTICAL), radius=18)
-    bevel = np.clip((dist - 1.6)/13.4, 0, 1)
+    dist = distances((*HORIZONTAL, *VERTICAL), radius=21)
+    bevel = np.clip((dist - 1.2)/16.8, 0, 1)
     bevel *= bevel * (3 - 2*bevel)
-    height = 0.42 + bevel * 0.58
+    height = 0.69 + bevel * 0.31
     dx = (np.roll(height, -1, axis=1)-np.roll(height, 1, axis=1))*3
     dy = (np.roll(height, -1, axis=0)-np.roll(height, 1, axis=0))*3
     length = np.sqrt(1 + dx*dx + dy*dy)
     rgba = np.stack((.5 + .5/length, .5 - .5*dy/length, .5 - .5*dx/length, height), axis=2)
-    assert np.min(height) < .5 and np.max(height) == 1
-    return pack('<BBBHHBHHHHBB', 0, 0, 2, 0, 0, 0, 0, 0, SIZE, SIZE, 32, 40) + np.rint(rgba*255).astype(np.uint8).tobytes()
+    assert .68 < np.min(height) < .70 and np.max(height) == 1
+    pixels = np.rint(rgba*255).astype(np.uint8)
+    alpha = pixels[:, :, 3].astype(np.int16)
+    assert (alpha.min(), alpha.max()) == (176, 255)
+    for axis in (0, 1):
+        assert np.max(np.abs(alpha - np.roll(alpha, 1, axis=axis))) <= 8
+    header = pack('<BBBHHBHHHHBB', 0, 0, 2, 0, 0, 0, 0, 0, SIZE, SIZE, 32, 40)
+    return header + pixels.tobytes()
 
 
 if __name__ == '__main__':

@@ -1,8 +1,8 @@
 diff --git a/SP/code/rend2/glsl/lightall_fp.glsl b/SP/code/rend2/glsl/lightall_fp.glsl
-index d2c115f..f8f3f00 100644
+index d2c115f..1bbe65e 100644
 --- a/SP/code/rend2/glsl/lightall_fp.glsl
 +++ b/SP/code/rend2/glsl/lightall_fp.glsl
-@@ -390,10 +390,33 @@ float RayIntersectDisplaceMap(vec2 dp, vec2 ds, sampler2D normalMap)
+@@ -390,10 +390,34 @@ float RayIntersectDisplaceMap(vec2 dp, vec2 ds, sampler2D normalMap)
  }
  
  
@@ -13,7 +13,8 @@ index d2c115f..f8f3f00 100644
 +#if defined(USE_DW_INDEPENDENT_RELIEF)
 +#define DW_POM_LOOP_CAP DW_POM_MAX_LAYERS
 +#define DW_POM_REFINE_CAP DW_POM_REFINE_STEPS
-+#define DW_POM_MAX_OFFSET 0.045
++#define DW_POM_MAX_OFFSET u_NormalScale.z
++#define DW_POM_MAX_TRACE_PIXELS 18.0
 +#define DW_POM_DEPTH_SCALE 1.0
 +#define DW_POM_GRAZING_FADE_START 0.18
 +#define DW_POM_GRAZING_FADE_END 0.46
@@ -37,7 +38,7 @@ index d2c115f..f8f3f00 100644
  
  vec2 DW_ClampPomVector(vec2 v)
  {
-@@ -403,8 +426,21 @@ vec2 DW_ClampPomVector(vec2 v)
+@@ -403,8 +427,21 @@ vec2 DW_ClampPomVector(vec2 v)
  	return v;
  }
  
@@ -60,12 +61,20 @@ index d2c115f..f8f3f00 100644
  	float vz = max(abs(viewTS.z), 0.12);
  	float NoV = clamp(vz, 0.0, 1.0);
  	float layerCountF = mix(float(DW_POM_MAX_LAYERS), float(DW_POM_MIN_LAYERS), NoV);
-@@ -420,6 +456,13 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
+@@ -420,6 +457,21 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
  	grazingFade = grazingFade * grazingFade * (3.0 - 2.0 * grazingFade);
  
  	vec2 totalOffset = DW_ClampPomVector((-viewTS.xy / vz) * materialDepth * grazingFade);
 +#if defined(USE_DW_INDEPENDENT_RELIEF)
-+	if (dot(totalOffset, totalOffset) < 1.0e-10)
++	// Limit the trace in projected pixels as well as in UV space. Up close a few
++	// texels can cover a large part of the screen. Keep gradients in base UVs.
++	float uvArea = abs(uvDx.x * uvDy.y - uvDx.y * uvDy.x);
++	vec2 traceInPixelsTimesArea = vec2(totalOffset.x * uvDy.y - totalOffset.y * uvDy.x,
++		uvDx.x * totalOffset.y - uvDx.y * totalOffset.x);
++	float traceLength = length(traceInPixelsTimesArea);
++	if (traceLength > DW_POM_MAX_TRACE_PIXELS * uvArea)
++		totalOffset *= (DW_POM_MAX_TRACE_PIXELS * uvArea) / traceLength;
++	if (!(uvArea > 0.0) || dot(totalOffset, totalOffset) < 1.0e-10)
 +	{
 +		hitDepth = 0.0;
 +		return baseUv;
@@ -74,7 +83,7 @@ index d2c115f..f8f3f00 100644
  	vec2 deltaUv = totalOffset / float(layerCount);
  	float deltaDepth = 1.0 / float(layerCount);
  
-@@ -427,7 +470,7 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
+@@ -427,7 +479,7 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
  	vec2 previousUv = baseUv;
  	float currentDepth = 0.0;
  	float previousDepth = 0.0;
@@ -83,7 +92,7 @@ index d2c115f..f8f3f00 100644
  	float previousMapDepth = currentMapDepth;
  
  	for (int i = 0; i < DW_POM_LOOP_CAP; ++i)
-@@ -441,7 +484,7 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
+@@ -441,7 +493,7 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
  
  		currentUv += deltaUv;
  		currentDepth += deltaDepth;
@@ -92,7 +101,7 @@ index d2c115f..f8f3f00 100644
  	}
  
  	// If the first sample already lies inside the surface, keep the base UV.
-@@ -464,7 +507,7 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
+@@ -464,7 +516,7 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
  
  		vec2 midUv = (lowUv + highUv) * 0.5;
  		float midDepth = (lowDepth + highDepth) * 0.5;
@@ -101,7 +110,7 @@ index d2c115f..f8f3f00 100644
  
  		if (midDepth >= mapDepth)
  		{
-@@ -480,8 +523,8 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
+@@ -480,8 +532,8 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
  
  	// One secant-style interpolation inside the refined bracket reduces stair-step
  	// swimming without adding more texture fetches.
@@ -112,7 +121,7 @@ index d2c115f..f8f3f00 100644
  	float fLow = lowMap - lowDepth;
  	float fHigh = highMap - highDepth;
  	float denom = fLow - fHigh;
-@@ -491,6 +534,8 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
+@@ -491,6 +543,8 @@ vec2 DW_ParallaxOcclusionMap(vec2 baseUv, vec3 viewTS, sampler2D normalMap, out
  	return mix(lowUv, highUv, w);
  }
  
@@ -121,7 +130,7 @@ index d2c115f..f8f3f00 100644
  float DW_PomSelfShadow(vec2 uv, float hitDepth, vec3 lightTS, sampler2D normalMap)
  {
  	if (hitDepth <= 0.001 || lightTS.z <= 0.08)
-@@ -526,7 +571,9 @@ float DW_PomSelfShadow(vec2 uv, float hitDepth, vec3 lightTS, sampler2D normalMa
+@@ -526,7 +580,9 @@ float DW_PomSelfShadow(vec2 uv, float hitDepth, vec3 lightTS, sampler2D normalMa
  	return visibility;
  }
  #endif
@@ -131,7 +140,7 @@ index d2c115f..f8f3f00 100644
  float LightRay(vec2 dp, vec2 ds, sampler2D normalMap)
  {
  	const int linearSearchSteps = 16;
-@@ -779,6 +826,22 @@ void main()
+@@ -779,6 +835,22 @@ void main()
  
  	vec2 texCoords = var_TexCoords.xy;
  
@@ -154,7 +163,7 @@ index d2c115f..f8f3f00 100644
  #if defined(USE_PARALLAXMAP)
    #if defined(USE_PBR_PHYSICAL_RELIEF_V32)
  	vec3 offsetDir = E * tangentToWorld;
-@@ -791,7 +854,7 @@ void main()
+@@ -791,7 +863,7 @@ void main()
    #endif
  #endif
  
@@ -163,7 +172,7 @@ index d2c115f..f8f3f00 100644
  	
  	float alpha = diffuse.a * var_Color.a;
  	if (u_AlphaTest == 1)
-@@ -884,9 +947,9 @@ void main()
+@@ -884,9 +956,9 @@ void main()
  
    #if defined(USE_NORMALMAP)
      #if defined(SWIZZLE_NORMALMAP)
@@ -175,7 +184,7 @@ index d2c115f..f8f3f00 100644
      #endif
  	N.xy *= u_NormalScale.xy;
  	N.z = sqrt(clamp((0.25 - N.x * N.x) - N.y * N.y, 0.0, 1.0));
-@@ -978,7 +1041,7 @@ void main()
+@@ -978,7 +1050,7 @@ void main()
  	NH = clamp(dot(N, H), 0.0, 1.0);
  
    #if defined(USE_SPECULARMAP)
@@ -244,10 +253,20 @@ index c79409c..3e5c152 100644
  		}
  
 diff --git a/SP/code/rend2/tr_image.c b/SP/code/rend2/tr_image.c
-index e882966..d3ebdd2 100644
+index e882966..69d2e5b 100644
 --- a/SP/code/rend2/tr_image.c
 +++ b/SP/code/rend2/tr_image.c
-@@ -2732,6 +2732,79 @@ image_t	*R_FindImageFileExt( const char *name, imgType_t type, imgFlags_t flags,
+@@ -1616,7 +1616,8 @@ static qboolean RawImage_ScaleToPower2( byte **data, int *inout_width, int *inou
+ 	qboolean clampToEdge = flags & IMGFLAG_CLAMPTOEDGE;
+ 	qboolean scaled;
+ 	// Only user-explicit r_imageUpsample remains; no synthetic default resize.
+-	int dwUpsampleLevel = r_imageUpsample->integer;
++	// The pilot derives its ray budget from the authored, pre-mip height gradients.
++	int dwUpsampleLevel = (flags & IMGFLAG_AMF_RELIEF) ? 0 : r_imageUpsample->integer;
+ #if 0
+ 	static int rmse_saved = 0;
+ 
+@@ -2732,6 +2733,97 @@ image_t	*R_FindImageFileExt( const char *name, imgType_t type, imgFlags_t flags,
  }
  
  
@@ -256,14 +275,15 @@ index e882966..d3ebdd2 100644
 +image_t *R_FindAmfReliefImage(const image_t *diffuse)
 +{
 +	char root[MAX_QPATH], name[MAX_QPATH];
-+	const char *suffix = "_amf_nh.tga";
++	const char *suffix = "_amf_v3a1_nh.tga";
 +	byte *pixels;
-+	void *file;
++	void *file = NULL;
 +	const byte *header;
-+	int width = 0, height = 0, length, i, lo = 255, hi = 0;
++	int width = 0, height = 0, length, x, y, lo = 255, hi = 0;
++	int maxDx = 0, maxDy = 0;
 +	qboolean supported = qfalse;
 +	image_t *image;
-+	imgFlags_t flags = IMGFLAG_MIPMAP | IMGFLAG_NOLIGHTSCALE | IMGFLAG_NO_COMPRESSION |
++	imgFlags_t flags = IMGFLAG_MIPMAP | IMGFLAG_NOLIGHTSCALE | IMGFLAG_NO_COMPRESSION | IMGFLAG_AMF_RELIEF |
 +		(diffuse->flags & (IMGFLAG_PICMIP | IMGFLAG_CLAMPTOEDGE));
 +
 +	COM_StripExtension(diffuse->imgName, root, sizeof(root));
@@ -274,7 +294,7 @@ index e882966..d3ebdd2 100644
 +	{
 +		if (!Q_stricmp(image->imgName, name))
 +			return image->type == IMGTYPE_NORMALHEIGHT && image->internalFormat == GL_RGBA8 &&
-+			       image->flags == flags ? image : NULL;
++			       image->flags == flags && image->amfReliefMaxOffset > 0.0f ? image : NULL;
 +	}
 +
 +	// Validate the deliberately narrow 32-bit, uncompressed sidecar format
@@ -306,10 +326,18 @@ index e882966..d3ebdd2 100644
 +	R_LoadTGA(name, &pixels, &width, &height);
 +	if (!pixels)
 +		return NULL;
-+	for (i = 0; i < width * height; ++i)
++	for (y = 0; y < height; ++y)
 +	{
-+		lo = MIN(lo, pixels[i * 4 + 3]);
-+		hi = MAX(hi, pixels[i * 4 + 3]);
++		const byte *row = pixels + y * width * 4;
++		const byte *next = pixels + ((y + 1) & (height - 1)) * width * 4;
++		for (x = 0; x < width; ++x)
++		{
++			const int alpha = row[x * 4 + 3];
++			lo = MIN(lo, alpha);
++			hi = MAX(hi, alpha);
++			maxDx = MAX(maxDx, abs(alpha - row[((x + 1) & (width - 1)) * 4 + 3]));
++			maxDy = MAX(maxDy, abs(alpha - next[x * 4 + 3]));
++		}
 +	}
 +
 +	image = NULL;
@@ -317,8 +345,17 @@ index e882966..d3ebdd2 100644
 +		image = R_CreateImage(name, pixels, width, height, IMGTYPE_NORMALHEIGHT, flags, GL_RGBA8);
 +	ri.Free(pixels);
 +	if (image)
-+		ri.Printf(PRINT_ALL, "AMF_RELIEF_ASSET %s alpha=%d..%d size=%dx%d upload=%dx%d\n",
-+			name, lo, hi, width, height, image->uploadWidth, image->uploadHeight);
++	{
++		// A bilinear height field changes along the ray by at most |offset| * slope.
++		// Keep that product below 0.35, leaving margin against a folded UV projection.
++		const float slopeU = maxDx * width / 255.0f;
++		const float slopeV = maxDy * height / 255.0f;
++		const float slope = sqrtf(slopeU * slopeU + slopeV * slopeV);
++		image->amfReliefMaxOffset = MIN(0.010f, 0.35f / MAX(slope, 1.0f));
++		ri.Printf(PRINT_ALL, "AMF_RELIEF_ASSET %s alpha=%d..%d size=%dx%d upload=%dx%d slope=%.2f maxUV=%.6f\n",
++			name, lo, hi, width, height, image->uploadWidth, image->uploadHeight,
++			slope, image->amfReliefMaxOffset);
++	}
 +	else
 +		ri.Printf(PRINT_WARNING, "AMF_RELIEF_ASSET rejected dimensions or height: %s\n", name);
 +	return image;
@@ -351,10 +388,27 @@ index 452781d..5920241 100644
  	ri.Cvar_CheckRange(r_dwLutStrength, 0.0f, 1.0f, qfalse);
  	ri.Cvar_CheckRange(r_dwLutMode, 0, 2, qtrue);
 diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
-index c77321a..352936a 100644
+index c77321a..b6bf3f7 100644
 --- a/SP/code/rend2/tr_local.h
 +++ b/SP/code/rend2/tr_local.h
-@@ -815,8 +815,9 @@ enum
+@@ -117,6 +117,7 @@ typedef enum
+ 	IMGFLAG_CLAMPTOEDGE    = 0x0040,
+ 	IMGFLAG_GENNORMALMAP   = 0x0080,
+ 	IMGFLAG_PBRDATA        = 0x0100,
++	IMGFLAG_AMF_RELIEF     = 0x0200,
+ } imgFlags_t;
+ 
+ typedef struct image_s {
+@@ -135,6 +136,8 @@ typedef struct image_s {
+ 
+ 	qboolean characterMIP;      // independant 'character' mip scale ----(SA)	added
+ 
++	float amfReliefMaxOffset;  // Pilot heightfield slope limit in UV space.
++
+ 	int hash;           // for fast building of the backupHash
+ 
+ 	struct image_s* next;
+@@ -815,8 +818,9 @@ enum
  	LIGHTDEF_USE_PARALLAXMAP     = 0x0010,
  	LIGHTDEF_USE_SHADOWMAP       = 0x0020,
  	LIGHTDEF_ENTITY_BONE_ANIMATION = 0x0040,
@@ -366,7 +420,7 @@ index c77321a..352936a 100644
  };
  
  enum
-@@ -1968,6 +1969,7 @@ typedef struct {
+@@ -1968,6 +1972,7 @@ typedef struct {
  	shaderProgram_t fogShader[FOGDEF_COUNT];
  	shaderProgram_t dlightShader[DLIGHTDEF_COUNT];
  	shaderProgram_t lightallShader[LIGHTDEF_COUNT];
@@ -374,7 +428,7 @@ index c77321a..352936a 100644
  	shaderProgram_t shadowmapShader[SHADOWMAPDEF_COUNT];
  	shaderProgram_t pshadowShader;
  	shaderProgram_t down4xShader;
-@@ -2259,6 +2261,8 @@ extern cvar_t *r_dwA2C;
+@@ -2259,6 +2264,8 @@ extern cvar_t *r_dwA2C;
  extern cvar_t *r_dwAlphaCutoutEdgeFix;
  extern cvar_t *r_dwWorldCutoutAA;
  extern cvar_t *r_dwNorwayRailingFogFix;
@@ -383,7 +437,7 @@ index c77321a..352936a 100644
  extern cvar_t *r_dwLut;
  extern cvar_t *r_dwLutStrength;
  extern cvar_t *r_dwLutMode;
-@@ -2951,6 +2955,7 @@ void		R_UpdateSubImage( image_t *image, byte *pic, int x, int y, int width, int
+@@ -2951,6 +2958,7 @@ void		R_UpdateSubImage( image_t *image, byte *pic, int x, int y, int width, int
  
  void R_LoadImage( const char *name, byte **pic, int *width, int *height, GLenum *picFormat, int *numMips );
  image_t		*R_FindImageFile( const char *name, imgType_t type, imgFlags_t flags );
@@ -443,10 +497,10 @@ index 1ad2b23..20c6eac 100644
  			backEnd.pc.c_lightallDraws++;
  		}
 diff --git a/SP/code/rend2/tr_shader.c b/SP/code/rend2/tr_shader.c
-index 334e379..7a656db 100644
+index 334e379..9587d14 100644
 --- a/SP/code/rend2/tr_shader.c
 +++ b/SP/code/rend2/tr_shader.c
-@@ -3119,6 +3119,34 @@ static void CollapseStagesToLightall(shaderStage_t *diffuse,
+@@ -3119,6 +3119,36 @@ static void CollapseStagesToLightall(shaderStage_t *diffuse,
  		}
  	}
  
@@ -469,7 +523,9 @@ index 334e379..7a656db 100644
 +			diffuse->bundle[TB_NORMALMAP] = diffuse->bundle[0];
 +			diffuse->bundle[TB_NORMALMAP].numImageAnimations = 0;
 +			diffuse->bundle[TB_NORMALMAP].image[0] = heightImage;
-+			VectorSet4(diffuse->normalScale, r_baseNormalX->value, r_baseNormalY->value, 1.0f, 0.055f);
++			// V3A uses the otherwise unused normalScale.z component as the UV trace limit.
++			VectorSet4(diffuse->normalScale, r_baseNormalX->value, r_baseNormalY->value,
++				heightImage->amfReliefMaxOffset, 0.022f);
 +			if (tr.lightallShader[LIGHTDEF_USE_LIGHTMAP | relief].program &&
 +			    (!r_sunlightMode->integer ||
 +			     tr.lightallShader[LIGHTDEF_USE_LIGHTMAP | LIGHTDEF_USE_SHADOWMAP | relief].program) &&
@@ -481,7 +537,7 @@ index 334e379..7a656db 100644
  	if (r_specularMapping->integer)
  	{
  		image_t *diffuseImg;
-@@ -4763,6 +4791,10 @@ void R_PbrMaterialAudit_f(void)
+@@ -4763,6 +4793,10 @@ void R_PbrMaterialAudit_f(void)
  			parallax ? 1 : 0,
  			stage->normalScale[3],
  			pomActive ? "ACTIVE" : "INACTIVE");

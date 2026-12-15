@@ -19,7 +19,13 @@ assert 'r_pbr->integer' in guard and 'r_parallaxMapping' not in guard
 assert 'glRefConfig.glslMinorVersion < 30' in guard
 assert 'r_externalGLSL->integer' in guard
 assert 'IMGTYPE_NORMALHEIGHT, flags, GL_RGBA8' in image
-assert '_amf_nh.tga' in image
+assert '_amf_v3a1_nh.tga' in image
+assert '(flags & IMGFLAG_AMF_RELIEF) ? 0 : r_imageUpsample->integer' in image
+assert '0.35f / MAX(slope, 1.0f)' in image
+assert 'heightImage->amfReliefMaxOffset, 0.022f' in stage
+fragment = (root / 'glsl/lightall_fp.glsl').read_text()
+assert '#define DW_POM_MAX_OFFSET u_NormalScale.z' in fragment
+assert 'traceLength > DW_POM_MAX_TRACE_PIXELS * uvArea' in fragment
 collapse = stage.split('static void CollapseStagesToLightall', 1)[1].split('static ', 1)[0]
 assert collapse.index('IMGTYPE_NORMAL, normalFlags') < collapse.index('R_FindAmfReliefImage')
 assert 'shader.lightmapIndex >= 0' in collapse
@@ -92,4 +98,4 @@ with TemporaryDirectory() as folder:
     for version, params in product((120, 130, 150), ({}, LEGACY)):
         link(version, ROLES[0], params, 'PBR3' if params else 'classic')
         count += 1
-print(f'AMF V3A: linked {count} LightAll combinations, including classic and legacy PBR3.')
+print(f'AMF V3A.1: linked {count} LightAll combinations, including classic and legacy PBR3.')
