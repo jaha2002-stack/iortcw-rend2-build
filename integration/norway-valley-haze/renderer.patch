@@ -13,10 +13,10 @@ index c4ee47b..4287ab6 100644
    $(B)/rend2/glsl/volumetriclocal_vp.o \
 diff --git a/SP/code/rend2/glsl/norwayhaze_fp.glsl b/SP/code/rend2/glsl/norwayhaze_fp.glsl
 new file mode 100644
-index 0000000..b6d1d66
+index 0000000..f36dc3b
 --- /dev/null
 +++ b/SP/code/rend2/glsl/norwayhaze_fp.glsl
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,154 @@
 +uniform sampler2D u_TextureMap;
 +#if defined(DW_NORWAY_HAZE_MSAA)
 +uniform sampler2DMS u_ScreenDepthMap;
@@ -40,6 +40,46 @@ index 0000000..b6d1d66
 +    float above = 1.0 - height;
 +    float centre = max(1.0 - dot(p.xy, p.xy), 0.0);
 +    return 6.75 * height * above * above * centre * centre;
++}
++
++float nearHazeProfile(vec3 point, vec3 stepAlongRay, float t)
++{
++    float densityWeight = smoothstep(u_NorwayHazeParams.z, u_NorwayHazeParams.w, t);
++    return densityWeight * hazeProfile(point, stepAlongRay, t);
++}
++
++float integrateHaze(vec3 point, vec3 stepAlongRay, float start, float end, bool nearCamera)
++{
++    if (end <= start)
++        return 0.0;
++
++    float middle = 0.5 * (end + start);
++    float halfLength = 0.5 * (end - start);
++    if (nearCamera)
++    {
++        // The cubic ingress adds three degrees to the profile. Six nodes
++        // integrate the resulting degree-ten polynomial on this interval.
++        float outer = 0.9324695142 * halfLength;
++        float inner = 0.6612093865 * halfLength;
++        float centre = 0.2386191861 * halfLength;
++        return halfLength * (
++            0.1713244924 * (nearHazeProfile(point, stepAlongRay, middle - outer) +
++                            nearHazeProfile(point, stepAlongRay, middle + outer)) +
++            0.3607615730 * (nearHazeProfile(point, stepAlongRay, middle - inner) +
++                            nearHazeProfile(point, stepAlongRay, middle + inner)) +
++            0.4679139346 * (nearHazeProfile(point, stepAlongRay, middle - centre) +
++                            nearHazeProfile(point, stepAlongRay, middle + centre)));
++    }
++
++    // The product of the vertical and radial profiles is degree seven on
++    // this interval. The four Gauss-Legendre nodes integrate it exactly.
++    float outerNode = 0.8611363116 * halfLength;
++    float innerNode = 0.3399810436 * halfLength;
++    return halfLength * (
++        0.3478548451 * (hazeProfile(point, stepAlongRay, middle - outerNode) +
++                        hazeProfile(point, stepAlongRay, middle + outerNode)) +
++        0.6521451549 * (hazeProfile(point, stepAlongRay, middle - innerNode) +
++                        hazeProfile(point, stepAlongRay, middle + innerNode)));
 +}
 +
 +float hazeOpacity(float depth, vec3 ray, float rayScale)
@@ -87,19 +127,18 @@ index 0000000..b6d1d66
 +    if (end <= start)
 +        return 0.0;
 +
-+    // The product of the vertical and radial profiles is degree seven on
-+    // this interval. The four Gauss-Legendre nodes integrate it exactly.
-+    float middle = 0.5 * (end + start);
-+    float halfLength = 0.5 * (end - start);
-+    float outerNode = 0.8611363116 * halfLength;
-+    float innerNode = 0.3399810436 * halfLength;
-+    float integral = halfLength * (
-+        0.3478548451 * (hazeProfile(point, stepAlongRay, middle - outerNode) +
-+                        hazeProfile(point, stepAlongRay, middle + outerNode)) +
-+        0.6521451549 * (hazeProfile(point, stepAlongRay, middle - innerNode) +
-+                        hazeProfile(point, stepAlongRay, middle + innerNode)));
-+    float distanceFade = smoothstep(u_NorwayHazeParams.z, u_NorwayHazeParams.w, surfaceDistance);
-+    return min(1.0 - exp(-u_NorwayHazeParams.y * integral), u_Color.a) * distanceFade;
++    // Weight the fog density along the ray, instead of fading the whole
++    // receiver as its distance crosses a camera-centred band.
++    float fullDensityDistance = u_NorwayHazeParams.w;
++    float integral = integrateHaze(point, stepAlongRay, start, min(end, fullDensityDistance), true);
++    integral += integrateHaze(point, stepAlongRay, max(start, fullDensityDistance), end, false);
++    float opacity = 1.0 - exp(-u_NorwayHazeParams.y * integral);
++
++    // Reach the same maximum opacity with a continuous first derivative.
++    float shoulderWidth = 0.12;
++    float shoulderStart = u_Color.a - shoulderWidth;
++    float t = clamp((opacity - shoulderStart) / (2.0 * shoulderWidth), 0.0, 1.0);
++    return min(opacity, shoulderStart) + shoulderWidth * t * (2.0 - t);
 +}
 +
 +void main()
@@ -158,7 +197,7 @@ index 0000000..f0e5d0b
 +    var_Ray = u_ViewForward - ndc.x * u_ViewLeft + ndc.y * u_ViewUp;
 +}
 diff --git a/SP/code/rend2/tr_backend.c b/SP/code/rend2/tr_backend.c
-index 0edd0a6..c721571 100644
+index 0edd0a6..f4b4403 100644
 --- a/SP/code/rend2/tr_backend.c
 +++ b/SP/code/rend2/tr_backend.c
 @@ -10570,6 +10570,92 @@ static void RB_DWFinalPolish(FBO_t *srcFbo, ivec4_t srcBox)
@@ -190,7 +229,7 @@ index 0edd0a6..c721571 100644
 +	vec4_t viewInfo, rect;
 +	vec3_t axis;
 +	vec4_t tint = { 0.30f, 0.35f, 0.44f, 0.48f };
-+	const vec4_t params = { 2368.0f, 0.00185f, 160.0f, 320.0f };
++	const vec4_t params = { 2368.0f, 0.00185f, 32.0f, 288.0f };
 +	float xmax, ymax;
 +	int samples = 0;
 +

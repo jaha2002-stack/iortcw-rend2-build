@@ -19,8 +19,8 @@ SCOPE = {'SP/Makefile'} | {f'SP/code/rend2/{name}' for name in (
     'tr_backend.c', 'tr_bsp.c', 'tr_glsl.c', 'tr_init.c', 'tr_local.h'
 )}
 NEW_SHADERS = {f'SP/code/rend2/glsl/norwayhaze_{stage}p.glsl' for stage in ('v', 'f')}
-NAME = 'DarkWolf_Rend2_Norway_Valley_Haze_Test_Win64'
-SOURCE_NAME = 'DarkWolf_Rend2_Norway_Valley_Haze_Exact_Source'
+NAME = 'DarkWolf_Rend2_Norway_Valley_Haze_V1_1_Test_Win64'
+SOURCE_NAME = 'DarkWolf_Rend2_Norway_Valley_Haze_V1_1_Exact_Source'
 RENDERER = 'renderer_sp_rend2_x64.dll'
 
 
@@ -57,10 +57,10 @@ def main():
         audit = inspect_binaries(Path(temp), runtime, {'architecture_and_imports': binaries})
 
     patch = (HERE / 'renderer.patch').read_bytes()
-    for script in ('renderer.patch', 'check.py'):
+    for script in ('renderer.patch', 'check.py', 'test-transition.py'):
         exact[f'integration/norway-valley-haze/{script}'] = (HERE / script).read_bytes()
     exact['README_SOURCE_RU.md'] = (
-        f'Norway Valley Haze Test. Run {os.environ["GITHUB_RUN_ID"]}, '
+        f'Norway Valley Haze V1.1 Test. Run {os.environ["GITHUB_RUN_ID"]}, '
         f'commit {os.environ["GITHUB_SHA"]}. Base Run {BASE_RUN}, commit {BASE_COMMIT}.\n'
     ).encode()
     exact['SOURCE_SHA256SUMS.txt'] = checksum_index(exact)
@@ -86,6 +86,8 @@ def main():
         'production_runtime_files_unchanged': sorted(runtime.keys() - {RENDERER}),
         'pilot_scope': {'map': 'norway', 'anchor_material': 'textures/alpha/chateau_c08'},
         'new_defaults': {'r_dwNorwayHaze': 0},
+        'supersedes_test_run': 49518707182,
+        'haze_transition': {'near_density_ramp_world_units': [32, 288], 'max_opacity': 0.48},
         'activation': 'live 0 or 1, verified HDR main view',
         'norway_hardware_validation': 'PENDING',
         'windows_gpu_performance_status': 'NOT_RUN',
