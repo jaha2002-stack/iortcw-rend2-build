@@ -1,4 +1,4 @@
-"""Build and verify the Norway haze test package against the published Norway runtime."""
+"""Build and verify the Norway fog test package against Clean Production."""
 import copy
 import json
 import os
@@ -16,11 +16,12 @@ BASE_COMMIT = '525801209a94196a1ff7051175147f4212f8acfe'
 BASE_ZIP = '4b782139915a8fbb786b3b2208528efa5a577720be12298181472c2016c95a05'
 BASE_INDEX = '11c134465d573255dc4d370ab67fd75400ac5c51d01e6f41231ac2dcdd2ead9a'
 SCOPE = {'SP/Makefile'} | {f'SP/code/rend2/{name}' for name in (
-    'tr_backend.c', 'tr_bsp.c', 'tr_glsl.c', 'tr_init.c', 'tr_local.h'
+    'tr_backend.c', 'tr_bsp.c', 'tr_glsl.c', 'tr_init.c', 'tr_local.h', 'tr_shade.c',
+    'glsl/fogpass_vp.glsl', 'glsl/generic_vp.glsl',
 )}
-NEW_SHADERS = {f'SP/code/rend2/glsl/norwayhaze_{stage}p.glsl' for stage in ('v', 'f')}
-NAME = 'DarkWolf_Rend2_Norway_Valley_Haze_V1_1_Test_Win64'
-SOURCE_NAME = 'DarkWolf_Rend2_Norway_Valley_Haze_V1_1_Exact_Source'
+NEW_SHADERS = {'SP/code/rend2/glsl/norwayfog_fp.glsl'}
+NAME = 'DarkWolf_Rend2_Norway_Valley_Fog_V2_Test_Win64'
+SOURCE_NAME = 'DarkWolf_Rend2_Norway_Valley_Fog_V2_Exact_Source'
 RENDERER = 'renderer_sp_rend2_x64.dll'
 
 
@@ -48,7 +49,7 @@ def main():
     assert {name: digest(data) for name, data in runtime.items()} == production['runtime_files_sha256']
     runtime[RENDERER] = (source / 'SP/build/release-mingw32-x86_64' / RENDERER).read_bytes()
     assert {name for name, data in runtime.items() if data != base[name]} == {RENDERER}
-    assert all(marker in runtime[RENDERER] for marker in (b'r_dwNorwayHaze', b'DW_NORWAY_HAZE_ACTIVE',
+    assert all(marker in runtime[RENDERER] for marker in (b'r_dwNorwayHaze', b'DW_NORWAY_FOG_ACTIVE',
                                                         b'r_dwNorwayRailingFogFix'))
     inspect_configs(runtime)
     binaries = copy.deepcopy(production['binary_and_import_audit'])
@@ -60,7 +61,7 @@ def main():
     for script in ('renderer.patch', 'check.py', 'test-transition.py'):
         exact[f'integration/norway-valley-haze/{script}'] = (HERE / script).read_bytes()
     exact['README_SOURCE_RU.md'] = (
-        f'Norway Valley Haze V1.1 Test. Run {os.environ["GITHUB_RUN_ID"]}, '
+        f'Norway Valley Fog V2 Test. Run {os.environ["GITHUB_RUN_ID"]}, '
         f'commit {os.environ["GITHUB_SHA"]}. Base Run {BASE_RUN}, commit {BASE_COMMIT}.\n'
     ).encode()
     exact['SOURCE_SHA256SUMS.txt'] = checksum_index(exact)
@@ -86,9 +87,13 @@ def main():
         'production_runtime_files_unchanged': sorted(runtime.keys() - {RENDERER}),
         'pilot_scope': {'map': 'norway', 'anchor_material': 'textures/alpha/chateau_c08'},
         'new_defaults': {'r_dwNorwayHaze': 0},
-        'supersedes_test_run': 49518707182,
-        'haze_transition': {'near_density_ramp_world_units': [32, 288], 'max_opacity': 0.48},
-        'activation': 'live 0 or 1, verified HDR main view',
+        'supersedes_test_run': 49523534393,
+        'haze_transition': {
+            'composition': 'existing Wolf fog pass',
+            'near_density_ramp_world_units': [32, 288],
+            'local_density_per_world_unit': 0.00030,
+        },
+        'activation': 'live 0 or 1 on Norway with r_wolffog 1 and active map fog',
         'norway_hardware_validation': 'PENDING',
         'windows_gpu_performance_status': 'NOT_RUN',
     }

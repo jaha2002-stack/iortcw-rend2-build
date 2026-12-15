@@ -1,37 +1,76 @@
 diff --git a/SP/Makefile b/SP/Makefile
-index c4ee47b..4287ab6 100644
+index c4ee47b..6f0c1df 100644
 --- a/SP/Makefile
 +++ b/SP/Makefile
-@@ -1925,6 +1925,8 @@ Q3R2STRINGOBJ = \
+@@ -1925,6 +1925,7 @@ Q3R2STRINGOBJ = \
    $(B)/rend2/glsl/shadowmask_vp.o \
    $(B)/rend2/glsl/volumetricsun_fp.o \
    $(B)/rend2/glsl/volumetricsun_vp.o \
-+  $(B)/rend2/glsl/norwayhaze_fp.o \
-+  $(B)/rend2/glsl/norwayhaze_vp.o \
++  $(B)/rend2/glsl/norwayfog_fp.o \
    $(B)/rend2/glsl/volumetriclocal_fp.o \
    $(B)/rend2/glsl/volumetriclocal_upscale_fp.o \
    $(B)/rend2/glsl/volumetriclocal_vp.o \
-diff --git a/SP/code/rend2/glsl/norwayhaze_fp.glsl b/SP/code/rend2/glsl/norwayhaze_fp.glsl
-new file mode 100644
-index 0000000..f36dc3b
---- /dev/null
-+++ b/SP/code/rend2/glsl/norwayhaze_fp.glsl
-@@ -0,0 +1,154 @@
-+uniform sampler2D u_TextureMap;
-+#if defined(DW_NORWAY_HAZE_MSAA)
-+uniform sampler2DMS u_ScreenDepthMap;
+diff --git a/SP/code/rend2/glsl/fogpass_vp.glsl b/SP/code/rend2/glsl/fogpass_vp.glsl
+index 7f9b15e..bce3d7c 100644
+--- a/SP/code/rend2/glsl/fogpass_vp.glsl
++++ b/SP/code/rend2/glsl/fogpass_vp.glsl
+@@ -31,7 +31,11 @@ uniform mat4 u_BoneMatrix[MAX_GLSL_BONES];
+ 
+ uniform vec4  u_Color;
+ 
++#if defined(DW_NORWAY_FOG)
++varying vec3    var_NorwayFogPosition;
 +#else
-+uniform sampler2D u_ScreenDepthMap;
+ varying float   var_Scale;
 +#endif
-+
+ 
+ #if defined(USE_DEFORM_VERTEXES)
+ vec3 DeformPosition(const vec3 pos, const vec3 normal, const vec2 st)
+@@ -133,5 +137,9 @@ void main()
+ 
+ 	gl_Position = u_ModelViewProjectionMatrix * vec4(position, 1.0);
+ 
++#if defined(DW_NORWAY_FOG)
++	var_NorwayFogPosition = position;
++#else
+ 	var_Scale = CalcFog(position) * u_Color.a * u_Color.a;
++#endif
+ }
+diff --git a/SP/code/rend2/glsl/generic_vp.glsl b/SP/code/rend2/glsl/generic_vp.glsl
+index 3f12e5f..55d5fe6 100644
+--- a/SP/code/rend2/glsl/generic_vp.glsl
++++ b/SP/code/rend2/glsl/generic_vp.glsl
+@@ -41,6 +41,7 @@ uniform vec3   u_TCGen0Vector1;
+ uniform vec4   u_FogDistance;
+ uniform vec4   u_FogDepth;
+ uniform float  u_FogEyeT;
++uniform float   u_NorwayFogEase;
+ uniform vec4   u_FogColorMask;
+ #endif
+ 
+@@ -268,6 +269,8 @@ float CalcFog(vec3 position)
+ {
+ 	float s = dot(vec4(position, 1.0), u_FogDistance);
+ #if defined(USE_WOLF_FOG_LINEAR)
++	if (u_NorwayFogEase > 0.5)
++		return smoothstep(0.0, 1.0, (s - u_FogDepth.x) / max(u_FogDepth.y - u_FogDepth.x, 1.0));
+ 	return 1.0 - (u_FogDepth.y - s) / (u_FogDepth.y - u_FogDepth.x);
+ #elif defined(USE_WOLF_FOG_EXPONENTIAL)
+ 	return 1.0 - exp(-u_FogDepth.z * s);
+diff --git a/SP/code/rend2/glsl/norwayfog_fp.glsl b/SP/code/rend2/glsl/norwayfog_fp.glsl
+new file mode 100644
+index 0000000..a1c591f
+--- /dev/null
++++ b/SP/code/rend2/glsl/norwayfog_fp.glsl
+@@ -0,0 +1,131 @@
 +uniform vec3 u_ViewOrigin;
-+uniform vec4 u_ViewInfo;            // near, far, MSAA samples, reserved
-+uniform vec4 u_NorwayHazeZone;      // centre xy, base z, top z
-+uniform vec4 u_NorwayHazeParams;    // radius, density, foreground start and end
-+uniform vec4 u_Color;               // linear haze tint, maximum opacity
++uniform vec4 u_FogDistance;
++uniform vec4 u_FogDepth;
++uniform vec4 u_NorwayHazeZone;      // xy centre, base z, top z
++uniform vec4 u_NorwayHazeParams;    // radius, density, ingress start and end
++uniform vec4 u_Color;               // the current Wolf fog color
 +
-+varying vec2 var_Tex;
-+varying vec3 var_Ray;
++varying vec3 var_NorwayFogPosition;
 +
 +float hazeProfile(vec3 point, vec3 stepAlongRay, float t)
 +{
@@ -82,19 +121,17 @@ index 0000000..f36dc3b
 +                        hazeProfile(point, stepAlongRay, middle + innerNode)));
 +}
 +
-+float hazeOpacity(float depth, vec3 ray, float rayScale)
++float localOpticalDepth(vec3 rayVector, float surfaceDistance)
 +{
-+    // The weapon uses depth range 0..0.3. Clear sky has no opaque receiver.
-+    if (depth <= 0.30001 || depth >= 0.999999)
++    if (!(u_NorwayHazeZone.w > u_NorwayHazeZone.z))
 +        return 0.0;
 +
-+    float surfaceDistance = rayScale * u_ViewInfo.x /
-+        (1.0 - depth * (1.0 - u_ViewInfo.x / u_ViewInfo.y));
 +    float start = u_NorwayHazeParams.z;
 +    float end = surfaceDistance;
 +    if (end <= start)
 +        return 0.0;
 +
++    vec3 ray = rayVector / surfaceDistance;
 +    vec3 extents = vec3(u_NorwayHazeParams.xx, u_NorwayHazeZone.w - u_NorwayHazeZone.z);
 +    vec3 point = (u_ViewOrigin - u_NorwayHazeZone.xyz) / extents;
 +    vec3 stepAlongRay = ray / extents;
@@ -127,83 +164,44 @@ index 0000000..f36dc3b
 +    if (end <= start)
 +        return 0.0;
 +
-+    // Weight the fog density along the ray, instead of fading the whole
-+    // receiver as its distance crosses a camera-centred band.
 +    float fullDensityDistance = u_NorwayHazeParams.w;
 +    float integral = integrateHaze(point, stepAlongRay, start, min(end, fullDensityDistance), true);
 +    integral += integrateHaze(point, stepAlongRay, max(start, fullDensityDistance), end, false);
-+    float opacity = 1.0 - exp(-u_NorwayHazeParams.y * integral);
-+
-+    // Reach the same maximum opacity with a continuous first derivative.
-+    float shoulderWidth = 0.12;
-+    float shoulderStart = u_Color.a - shoulderWidth;
-+    float t = clamp((opacity - shoulderStart) / (2.0 * shoulderWidth), 0.0, 1.0);
-+    return min(opacity, shoulderStart) + shoulderWidth * t * (2.0 - t);
++    return u_NorwayHazeParams.y * integral;
 +}
 +
-+void main()
++float norwayFogOpacity(vec3 worldPosition)
 +{
-+    vec4 scene = texture2D(u_TextureMap, var_Tex);
-+    ivec2 pixel = ivec2(gl_FragCoord.xy);
-+    float rayScale = length(var_Ray);
-+    vec3 ray = var_Ray / rayScale;
-+    float scale = 1.0;
++    float forwardDistance = max(dot(vec4(worldPosition, 1.0), u_FogDistance), 0.0);
++    vec3 cameraRay = worldPosition - u_ViewOrigin;
++    float localDepth = localOpticalDepth(cameraRay, length(cameraRay));
++#if defined(USE_WOLF_FOG_LINEAR)
++    float distanceFraction = clamp((forwardDistance - u_FogDepth.x) /
++        max(u_FogDepth.y - u_FogDepth.x, 1.0), 0.0, 1.0);
 +
-+#if defined(DW_NORWAY_HAZE_MSAA)
-+    // Use the nearest covered surface, never room depth behind a thin rail.
-+    // Scale at sky edges to avoid painting clear sky with terrain haze.
-+    int samples = int(u_ViewInfo.z);
-+    float depth = 1.0;
-+    float covered = 0.0;
-+    for (int i = 0; i < 32; ++i)
-+    {
-+        if (i >= samples)
-+            break;
-+        float sampleDepth = texelFetch(u_ScreenDepthMap, pixel, i).r;
-+        depth = min(depth, sampleDepth);
-+        covered += sampleDepth < 0.999999 ? 1.0 : 0.0;
-+    }
-+    scale = covered / float(samples);
++    // Advance the same native fog curve inside the valley. Both endpoints of
++    // the authored distance ramp are preserved, including its opaque far clip.
++    float fraction = 1.0 - (1.0 - distanceFraction) * exp(-localDepth);
++    return smoothstep(0.0, 1.0, fraction);
 +#else
-+    float depth = texelFetch(u_ScreenDepthMap, pixel, 0).r;
++    // For authored exponential fog, sum optical depths and evaluate once.
++    return 1.0 - exp(-(u_FogDepth.z * forwardDistance + localDepth));
 +#endif
-+
-+    float amount = scale * hazeOpacity(depth, ray, rayScale);
-+    gl_FragColor = vec4(mix(scene.rgb, u_Color.rgb, amount), scene.a);
 +}
-diff --git a/SP/code/rend2/glsl/norwayhaze_vp.glsl b/SP/code/rend2/glsl/norwayhaze_vp.glsl
-new file mode 100644
-index 0000000..f0e5d0b
---- /dev/null
-+++ b/SP/code/rend2/glsl/norwayhaze_vp.glsl
-@@ -0,0 +1,19 @@
-+attribute vec4 attr_Position;
-+attribute vec4 attr_TexCoord0;
-+
-+uniform mat4 u_ModelViewProjectionMatrix;
-+uniform vec3 u_ViewForward;
-+uniform vec3 u_ViewLeft;
-+uniform vec3 u_ViewUp;
-+uniform vec4 u_SunViewRect;
-+
-+varying vec2 var_Tex;
-+varying vec3 var_Ray;
 +
 +void main()
 +{
-+    gl_Position = u_ModelViewProjectionMatrix * vec4(attr_Position.xyz, 1.0);
-+    var_Tex = attr_TexCoord0.xy;
-+    vec2 ndc = 2.0 * (var_Tex - u_SunViewRect.xy) / u_SunViewRect.zw - 1.0;
-+    var_Ray = u_ViewForward - ndc.x * u_ViewLeft + ndc.y * u_ViewUp;
++    gl_FragColor = vec4(u_Color.rgb, norwayFogOpacity(var_NorwayFogPosition) *
++        u_Color.a * u_Color.a * u_Color.a);
 +}
 diff --git a/SP/code/rend2/tr_backend.c b/SP/code/rend2/tr_backend.c
-index 0edd0a6..f4b4403 100644
+index 0edd0a6..9cc7aea 100644
 --- a/SP/code/rend2/tr_backend.c
 +++ b/SP/code/rend2/tr_backend.c
-@@ -10570,6 +10570,92 @@ static void RB_DWFinalPolish(FBO_t *srcFbo, ivec4_t srcBox)
- 		FBO_FastBlit(outputFbo, srcBox, srcFbo, srcBox, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+@@ -2272,6 +2272,68 @@ static void DW_RenderGlassView(const drawSurfsCommand_t *cmd) {
+     VectorCopy(cmd->viewParms.portalPlane.normal,tr.dwGlassPlane[slot]);tr.dwGlassPlane[slot][3]=cmd->viewParms.portalPlane.dist-0.25f;
+     tr.dwGlassValid[slot]=qtrue;
  }
- 
 +static qboolean RB_NorwayHazeInLiquid(const world_t *world, const vec3_t origin)
 +{
 +	const norwayHazeLiquid_t *volume;
@@ -222,88 +220,63 @@ index 0edd0a6..f4b4403 100644
 +	return qfalse;
 +}
 +
-+static void RB_NorwayHaze(FBO_t *srcFbo, ivec4_t srcBox)
++static qboolean RB_NorwayFogActive(void)
 +{
-+	static unsigned int reportedBspHash;
-+	shaderProgram_t *shader;
-+	vec4_t viewInfo, rect;
-+	vec3_t axis;
-+	vec4_t tint = { 0.30f, 0.35f, 0.44f, 0.48f };
-+	const vec4_t params = { 2368.0f, 0.00185f, 32.0f, 288.0f };
-+	float xmax, ymax;
-+	int samples = 0;
++	static unsigned int reportedHash;
++	static int reportedReach = -1;
++	const glfog_t *fog = &glfogsettings[FOG_CURRENT];
++	const float radius = 2368.0f;
++	float distance = 0.0f;
++	int reach = 0;
 +
-+	if (!r_dwNorwayHaze->integer || !r_hdr->integer || !tr.world ||
-+	    tr.world->norwayHazeZone[3] <= tr.world->norwayHazeZone[2] ||
-+	    !srcFbo || !srcFbo->colorImage[0] || !tr.renderDepthImage || !tr.volumetricFullresFbo ||
++	// RDF_UNDERWATER aliases the normal main-view sky flag in this engine.
++	// Evaluate world liquid brushes instead of using that flag.
++	if (!r_dwNorwayHaze->integer || !r_wolffog->integer || r_materialDebug->integer ||
++	    !tr.world || Q_stricmp(tr.world->baseName, "norway") ||
++	    glfogNum <= FOG_NONE || !fog->registered ||
++	    (fog->mode != GL_LINEAR && fog->mode != GL_EXP) ||
++	    !tr.norwayFogShader[fog->mode != GL_LINEAR].program ||
 +	    backEnd.viewParms.targetFbo || backEnd.viewParms.isPortal || backEnd.viewParms.isMirror ||
-+	    backEnd.viewParms.stereoFrame != STEREO_CENTER ||
 +	    (backEnd.viewParms.flags & (VPF_ORTHOGRAPHIC | VPF_SHADOWMAP | VPF_DEPTHSHADOW)) ||
 +	    (backEnd.refdef.rdflags & (RDF_NOWORLDMODEL | RDF_HYPERSPACE | RDF_SKYBOXPORTAL |
 +	                              RDF_DRAWINGSKY | RDF_SNOOPERVIEW)) ||
-+	    backEnd.viewParms.zFar <= r_znear->value || srcBox[2] <= 0 || srcBox[3] <= 0 ||
 +	    RB_NorwayHazeInLiquid(tr.world, backEnd.viewParms.or.origin))
-+		return;
++		return qfalse;
 +
-+	// In this engine RDF_UNDERWATER shares the normal main-view sky bit.
-+	// Use world liquid brushes for the camera test instead.
-+	shader = &tr.norwayHazeShader;
-+	if (tr.norwayHazeMsaaShader.program && srcFbo == tr.msaaResolveFbo &&
-+	    tr.volumetricCoverageDepthTexture && tr.volumetricCoverageSamples >= 2 &&
-+	    tr.volumetricCoverageSamples <= 32)
++	if (tr.world->norwayHazeZone[3] > tr.world->norwayHazeZone[2])
 +	{
-+		shader = &tr.norwayHazeMsaaShader;
-+		samples = tr.volumetricCoverageSamples;
++		float dx = backEnd.viewParms.or.origin[0] - tr.world->norwayHazeZone[0];
++		float dy = backEnd.viewParms.or.origin[1] - tr.world->norwayHazeZone[1];
++		float x, y, z;
++		distance = sqrtf(dx * dx + dy * dy);
++		RB_FarPlaneExtents(1.0f, backEnd.viewParms.fovX, backEnd.viewParms.fovY, &x, &y);
++		z = backEnd.viewParms.zFar * sqrtf(1.0f + x * x + y * y);
++		reach = distance - radius <= z;
 +	}
-+	if (!shader->program)
-+		return;
-+
-+	RB_FarPlaneExtents(1.0f, backEnd.viewParms.fovX, backEnd.viewParms.fovY, &xmax, &ymax);
-+	VectorSet4(viewInfo, r_znear->value, backEnd.viewParms.zFar, (float)samples, 0.0f);
-+	VectorSet4(rect, srcBox[0] / (float)srcFbo->width, srcBox[1] / (float)srcFbo->height,
-+		srcBox[2] / (float)srcFbo->width, srcBox[3] / (float)srcFbo->height);
-+	GLSL_BindProgram(shader);
-+	GLSL_SetUniformVec3(shader, UNIFORM_VIEWORIGIN, backEnd.viewParms.or.origin);
-+	GLSL_SetUniformVec3(shader, UNIFORM_VIEWFORWARD, backEnd.viewParms.or.axis[0]);
-+	VectorScale(backEnd.viewParms.or.axis[1], xmax, axis);
-+	GLSL_SetUniformVec3(shader, UNIFORM_VIEWLEFT, axis);
-+	VectorScale(backEnd.viewParms.or.axis[2], ymax, axis);
-+	GLSL_SetUniformVec3(shader, UNIFORM_VIEWUP, axis);
-+	GLSL_SetUniformVec4(shader, UNIFORM_VIEWINFO, viewInfo);
-+	GLSL_SetUniformVec4(shader, UNIFORM_SUNVIEWRECT, rect);
-+	GLSL_SetUniformVec4(shader, UNIFORM_NORWAYHAZEZONE, tr.world->norwayHazeZone);
-+	GLSL_SetUniformVec4(shader, UNIFORM_NORWAYHAZEPARAMS, params);
-+	if (samples)
-+		GL_BindMultiTexture(GL_TEXTURE0 + TB_NORMALMAP, GL_TEXTURE_2D_MULTISAMPLE, tr.volumetricCoverageDepthTexture);
-+	else
-+		GL_BindToTMU(tr.renderDepthImage, TB_NORMALMAP);
-+
-+	// The existing full-resolution volumetric scratch has no scene depth
-+	// attachment. Copy only color back to the main target.
-+	FBO_Blit(srcFbo, srcBox, NULL, tr.volumetricFullresFbo, srcBox, shader, tint, 0);
-+	FBO_FastBlit(tr.volumetricFullresFbo, srcBox, srcFbo, srcBox, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-+	if (reportedBspHash != tr.world->fixtureBspHash)
++	if (reportedHash != tr.world->fixtureBspHash || reportedReach != reach)
 +	{
-+		reportedBspHash = tr.world->fixtureBspHash;
-+		ri.Printf(PRINT_ALL, "DW_NORWAY_HAZE_ACTIVE map=norway bsp=%08x coverageSamples=%d radius=%.0f\n",
-+			reportedBspHash, samples, params[0]);
++		reportedHash = tr.world->fixtureBspHash;
++		reportedReach = reach;
++		ri.Printf(PRINT_ALL, "DW_NORWAY_FOG_ACTIVE bsp=%08x mode=%s range=%.0f..%.0f zFar=%.0f color=(%.3f %.3f %.3f) zoneReach=%d distance=%.0f\n",
++			reportedHash, fog->mode == GL_LINEAR ? "linear" : "exp", fog->start, fog->end,
++			backEnd.viewParms.zFar, fog->color[0], fog->color[1], fog->color[2], reach, distance);
 +	}
++	return qtrue;
 +}
 +
- const void *RB_PostProcess(const void *data)
- {
- 	const postProcessCommand_t *cmd = data;
-@@ -10785,6 +10871,8 @@ const void *RB_PostProcess(const void *data)
- 
- 	if (srcFbo)
- 	{
-+		RB_NorwayHaze(srcFbo, srcBox);
-+
- 		// DARKWOLF_SUN_VOLUMETRIC_V0_3: production HDR volumetric pass.
- 		tr.volumetricSunPerfRaymarchThisFrame = 0; // DARKWOLF_SUN_VOLUMETRIC_PERF_ISOLATION_V0_3
- 		if (r_volumetricSun->integer) {
+ const void	*RB_DrawSurfs( const void *data ) {
+     static backEndState_t dwPlanarSavedBackend;
+ 	const drawSurfsCommand_t	*cmd;
+@@ -2293,6 +2355,7 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 	backEnd.refdef = cmd->refdef;
+     backEnd.viewParms = cmd->viewParms;
+ 	backEnd.sunShadowReceiverLayers = qfalse;
++	backEnd.norwayFogActive = RB_NorwayFogActive();
+     if ((tr.dwWaterReflectionFbo && cmd->viewParms.targetFbo==tr.dwWaterReflectionFbo) ||
+         (DW_GlassSlotForFbo(cmd->viewParms.targetFbo)>=0)) {
+         mat4_t projection, modelview;
 diff --git a/SP/code/rend2/tr_bsp.c b/SP/code/rend2/tr_bsp.c
-index 631e78f..2c6ca8a 100644
+index 631e78f..cf1eb8b 100644
 --- a/SP/code/rend2/tr_bsp.c
 +++ b/SP/code/rend2/tr_bsp.c
 @@ -2900,6 +2900,158 @@ RE_LoadWorldMap
@@ -409,6 +382,7 @@ index 631e78f..2c6ca8a 100644
 +	if (Q_stricmp(world->baseName, "norway"))
 +		return;
 +
++	R_LoadNorwayHazeLiquids(world, brushes, sides);
 +	for (i = 0; i < world->numWorldSurfaces; ++i)
 +	{
 +		const msurface_t *surface = &world->surfaces[i];
@@ -455,7 +429,6 @@ index 631e78f..2c6ca8a 100644
 +	// offer too few receivers and can still use the balcony-relative profile.
 +	floor = count >= 3 ? heights[count / 3] : deck - 300.0f;
 +	VectorSet4(world->norwayHazeZone, x, y, floor - 104.0f, MIN(deck - 58.0f, floor + 224.0f));
-+	R_LoadNorwayHazeLiquids(world, brushes, sides);
 +	ri.Printf(PRINT_ALL,
 +		"DW_NORWAY_HAZE_ZONE map=norway bsp=%08x anchor=%d xy=(%.1f %.1f) floor=%.1f top=%.1f deck=%.1f samples=%d\n",
 +		world->fixtureBspHash, (int)(anchor - world->surfaces), x, y, floor,
@@ -474,70 +447,64 @@ index 631e78f..2c6ca8a 100644
  	R_LoadVisibility( &header->lumps[LUMP_VISIBILITY] );
  	ri.Cmd_ExecuteText( EXEC_NOW, "updatescreen\n" );
 diff --git a/SP/code/rend2/tr_glsl.c b/SP/code/rend2/tr_glsl.c
-index c79409c..687e662 100644
+index c79409c..64032b6 100644
 --- a/SP/code/rend2/tr_glsl.c
 +++ b/SP/code/rend2/tr_glsl.c
-@@ -58,6 +58,8 @@ extern const char *fallbackShader_shadowfill_vp;
+@@ -58,6 +58,7 @@ extern const char *fallbackShader_shadowfill_vp;
  extern const char *fallbackShader_shadowfill_fp;
  extern const char *fallbackShader_shadowmask_vp;
  extern const char *fallbackShader_shadowmask_fp;
-+extern const char *fallbackShader_norwayhaze_vp;
-+extern const char *fallbackShader_norwayhaze_fp;
++extern const char *fallbackShader_norwayfog_fp;
  extern const char *fallbackShader_volumetricsun_vp; // DARKWOLF_SUN_VOLUMETRIC_V0_3
  extern const char *fallbackShader_volumetricsun_fp;
  extern const char *fallbackShader_volumetriclocal_vp; // DARKWOLF_LOCAL_VOLUMETRIC_V0_1
-@@ -163,6 +165,8 @@ static uniformInfo_t uniformsInfo[] =
+@@ -163,6 +164,9 @@ static uniformInfo_t uniformsInfo[] =
  
  	{ "u_ViewInfo",        GLSL_VEC4 },
  	{ "u_SunViewRect",     GLSL_VEC4 },
 +	{ "u_NorwayHazeZone",  GLSL_VEC4 },
 +	{ "u_NorwayHazeParams",GLSL_VEC4 },
++	{ "u_NorwayFogEase",   GLSL_FLOAT },
  	{ "u_LocalViewRect",   GLSL_VEC4 },
  	{ "u_LocalCoverageInfo", GLSL_VEC3 },
  	{ "u_ViewOrigin",      GLSL_VEC3 },
-@@ -1086,6 +1090,21 @@ static void DW_InitGlassShader(void) {
+@@ -1086,6 +1090,19 @@ static void DW_InitGlassShader(void) {
      GLSL_FinishGPUShader(sp);
      ri.Printf(PRINT_ALL,"DW Glass V1 shader READY\n");
  }
-+static void GLSL_InitNorwayHazeProgram(shaderProgram_t *program, const char *name, const char *defines)
++static void GLSL_InitNorwayFogProgram(shaderProgram_t *program, const char *name, const char *defines)
 +{
 +	if (!GLSL_InitGPUShaderInternal(program, name, ATTR_POSITION | ATTR_TEXCOORD, qtrue,
-+		defines, qtrue, fallbackShader_norwayhaze_vp, fallbackShader_norwayhaze_fp, qtrue))
++		defines, qtrue, fallbackShader_fogpass_vp, fallbackShader_norwayfog_fp, qtrue))
 +	{
-+		ri.Printf(PRINT_WARNING, "DW_NORWAY_HAZE unavailable program=%s\n", name);
++		ri.Printf(PRINT_WARNING, "DW_NORWAY_FOG unavailable program=%s\n", name);
 +		return;
 +	}
 +
 +	GLSL_InitUniforms(program);
-+	GLSL_SetUniformInt(program, UNIFORM_TEXTUREMAP, TB_COLORMAP);
-+	GLSL_SetUniformInt(program, UNIFORM_SCREENDEPTHMAP, TB_NORMALMAP);
 +	GLSL_FinishGPUShader(program);
 +}
 +
  void GLSL_InitGPUShaders(void)
  {
  	int             startTime, endTime;
-@@ -1714,6 +1733,14 @@ void GLSL_InitGPUShaders(void)
+@@ -1714,6 +1731,10 @@ void GLSL_InitGPUShaders(void)
  	numEtcShaders++;
  
  
-+	// These optional programs support a live switch in the Norway main view.
-+	if (r_hdr->integer && tr.volumetricFullresFbo && QGL_VERSION_ATLEAST(3, 0))
-+	{
-+		GLSL_InitNorwayHazeProgram(&tr.norwayHazeShader, "norwayhaze", "");
-+		if (tr.volumetricCoverageDepthTexture)
-+			GLSL_InitNorwayHazeProgram(&tr.norwayHazeMsaaShader, "norwayhaze_msaa", "#define DW_NORWAY_HAZE_MSAA\n");
-+	}
++	// Reuse the existing world fog draws for the live Norway A/B.
++	GLSL_InitNorwayFogProgram(&tr.norwayFogShader[0], "norwayfog_linear", "#define DW_NORWAY_FOG\n#define USE_WOLF_FOG_LINEAR\n");
++	GLSL_InitNorwayFogProgram(&tr.norwayFogShader[1], "norwayfog_exp", "#define DW_NORWAY_FOG\n#define USE_WOLF_FOG_EXPONENTIAL\n");
 +
  	// DARKWOLF_SUN_VOLUMETRIC_V0_3
  	if (r_volumetricSun->integer)
  	{
-@@ -1945,6 +1972,8 @@ void GLSL_ShutdownGPUShaders(void)
+@@ -1945,6 +1966,8 @@ void GLSL_ShutdownGPUShaders(void)
  		GLSL_DeleteGPUShader(&tr.calclevels4xShader[i]);
  
  	GLSL_DeleteGPUShader(&tr.shadowmaskShader);
-+	GLSL_DeleteGPUShader(&tr.norwayHazeShader);
-+	GLSL_DeleteGPUShader(&tr.norwayHazeMsaaShader);
++	GLSL_DeleteGPUShader(&tr.norwayFogShader[0]);
++	GLSL_DeleteGPUShader(&tr.norwayFogShader[1]);
  	GLSL_DeleteGPUShader(&tr.volumetricSunCoverageShader);
  	GLSL_DeleteGPUShader(&tr.volumetricSunShader); // DARKWOLF_SUN_VOLUMETRIC_V0_3
  	GLSL_DeleteGPUShader(&tr.volumetricLocalShader); // DARKWOLF_LOCAL_VOLUMETRIC_V0_1
@@ -563,19 +530,20 @@ index 452781d..bc5af84 100644
  	ri.Cvar_CheckRange(r_dwLutStrength, 0.0f, 1.0f, qfalse);
  	ri.Cvar_CheckRange(r_dwLutMode, 0, 2, qtrue);
 diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
-index c77321a..a121986 100644
+index c77321a..6acdc3c 100644
 --- a/SP/code/rend2/tr_local.h
 +++ b/SP/code/rend2/tr_local.h
-@@ -922,6 +922,8 @@ typedef enum
+@@ -922,6 +922,9 @@ typedef enum
  
  	UNIFORM_VIEWINFO, // znear, zfar, width/2, height/2
  	UNIFORM_SUNVIEWRECT,
 +	UNIFORM_NORWAYHAZEZONE,
 +	UNIFORM_NORWAYHAZEPARAMS,
++	UNIFORM_NORWAYFOGEASE,
  	UNIFORM_LOCALVIEWRECT,
  	UNIFORM_LOCALCOVERAGEINFO,
  	UNIFORM_VIEWORIGIN,
-@@ -1453,12 +1455,20 @@ typedef struct {
+@@ -1453,12 +1456,20 @@ typedef struct {
  	int			numSurfaces;
  } bmodel_t;
  
@@ -596,15 +564,23 @@ index c77321a..a121986 100644
  
  	int			numShaders;
  	dshader_t	*shaders;
-@@ -2001,6 +2011,7 @@ typedef struct {
+@@ -1814,6 +1825,7 @@ typedef struct {
+ 	FBO_t *last2DFBO;
+ 	qboolean    colorMask[4];
+ 	qboolean    depthFill;
++	qboolean    norwayFogActive;
+ 	qboolean    ssgiEntityDepthFill; // REND2_GI_2_V1_5_SCENE_ENTITY_WORLD_MASK
+ 	int dlightDiagLightallDraws;
+ 	int dlightDiagShadowLightallDraws;
+@@ -2001,6 +2013,7 @@ typedef struct {
  	GLuint volumetricCoverageDepthTexture;
  	int volumetricCoverageSamples;
  	shaderProgram_t volumetricSunCoverageShader;
-+	shaderProgram_t norwayHazeShader, norwayHazeMsaaShader;
++	shaderProgram_t norwayFogShader[2]; // linear, exponential
  	shaderProgram_t volumetricSunShader; // DARKWOLF_SUN_VOLUMETRIC_V0_3
  	shaderProgram_t volumetricLocalShader; // DARKWOLF_LOCAL_VOLUMETRIC_V0_1
  	shaderProgram_t volumetricLocalCoverageShader;
-@@ -2259,6 +2270,7 @@ extern cvar_t *r_dwA2C;
+@@ -2259,6 +2272,7 @@ extern cvar_t *r_dwA2C;
  extern cvar_t *r_dwAlphaCutoutEdgeFix;
  extern cvar_t *r_dwWorldCutoutAA;
  extern cvar_t *r_dwNorwayRailingFogFix;
@@ -612,3 +588,63 @@ index c77321a..a121986 100644
  extern cvar_t *r_dwLut;
  extern cvar_t *r_dwLutStrength;
  extern cvar_t *r_dwLutMode;
+diff --git a/SP/code/rend2/tr_shade.c b/SP/code/rend2/tr_shade.c
+index 1ad2b23..24fcad0 100644
+--- a/SP/code/rend2/tr_shade.c
++++ b/SP/code/rend2/tr_shade.c
+@@ -1254,6 +1254,7 @@ static void RB_FogPass( int wolfFog ) {
+ 	float	eyeT = 0;
+ 	shaderProgram_t *sp;
+ 	glfog_t *glFog = NULL;
++	qboolean norwayFog;
+ 
+ 	int deformGen;
+ 	vec5_t deformParams;
+@@ -1291,6 +1292,10 @@ static void RB_FogPass( int wolfFog ) {
+ 	}
+ 
+ 	ComputeDeformValues(&deformGen, deformParams);
++	norwayFog = (backEnd.norwayFogActive && glFog == &glfogsettings[FOG_CURRENT] &&
++		backEnd.currentEntity == &tr.worldEntity && deformGen == DGEN_NONE &&
++		!glState.vertexAnimation && !glState.boneAnimation &&
++		!tess.shader->isSky && !(tess.shader->contentFlags & (CONTENTS_WATER | CONTENTS_SLIME | CONTENTS_LAVA))) ? qtrue : qfalse;
+ 
+ 	{
+ 		int index = 0;
+@@ -1311,7 +1316,7 @@ static void RB_FogPass( int wolfFog ) {
+ 				index |= FOGDEF_USE_WOLF_FOG_EXPONENTIAL;
+ 		}
+ 		
+-		sp = &tr.fogShader[index];
++		sp = norwayFog ? &tr.norwayFogShader[glFog->mode != GL_LINEAR] : &tr.fogShader[index];
+ 	}
+ 
+ 	backEnd.pc.c_fogDraws++;
+@@ -1369,6 +1374,13 @@ static void RB_FogPass( int wolfFog ) {
+ 		color[3] = ((unsigned char *)(&fog->colorInt))[3] / 255.0f;
+ 	}
+ 	GLSL_SetUniformVec4(sp, UNIFORM_COLOR, color);
++	if (norwayFog)
++	{
++		const vec4_t params = { 2368.0f, 0.00030f, 32.0f, 288.0f };
++		GLSL_SetUniformVec3(sp, UNIFORM_VIEWORIGIN, backEnd.viewParms.or.origin);
++		GLSL_SetUniformVec4(sp, UNIFORM_NORWAYHAZEZONE, tr.world->norwayHazeZone);
++		GLSL_SetUniformVec4(sp, UNIFORM_NORWAYHAZEPARAMS, params);
++	}
+ 
+ 	ComputeFogValues(fogDistanceVector, fogDepthVector, &eyeT, glFog);
+ 
+@@ -2168,6 +2180,13 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
+ 
+ 		if ( input->fogNum || glFog ) {
+ 			ComputeFogValues(fogDistanceVector, fogDepthVector, &eyeT, glFog);
++			if (glFog)
++			{
++				qboolean ease = backEnd.norwayFogActive && glFog == &glfogsettings[FOG_CURRENT] &&
++					!(backEnd.currentEntity->e.renderfx & RF_DEPTHHACK) && !tess.shader->isSky &&
++					!(tess.shader->contentFlags & (CONTENTS_WATER | CONTENTS_SLIME | CONTENTS_LAVA));
++				GLSL_SetUniformFloat(sp, UNIFORM_NORWAYFOGEASE, ease ? 1.0f : 0.0f);
++			}
+ 
+ 			GLSL_SetUniformVec4(sp, UNIFORM_FOGDISTANCE, fogDistanceVector);
+ 			GLSL_SetUniformVec4(sp, UNIFORM_FOGDEPTH, fogDepthVector);

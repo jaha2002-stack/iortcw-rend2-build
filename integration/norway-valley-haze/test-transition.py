@@ -1,4 +1,4 @@
-"""Render the production opacity function in floating point on a controlled depth sweep."""
+"""Test the full unified fog fragment with the stock color and both distance modes."""
 from pathlib import Path
 import sys
 
@@ -32,86 +32,61 @@ GL.glViewport(0, 0, width, 1)
 GL.glDisable(GL.GL_DITHER)
 
 vertex = '#version 150\nin vec2 attr_Position; void main() { gl_Position = vec4(attr_Position, 0.0, 1.0); }'
-header = '#version 150\n#define varying in\nout vec4 out_Color;\n'
 pixels = np.array([[-1, -1], [1, -1], [-1, 1], [1, 1]], dtype='f4')
+rgba = (0.4, 0.4, 0.45, 1.0)
+positions = np.arange(width) * 4.0
 
-radius, density, opacity_cap = 2368.0, 0.00185, 0.48
-start, end = 32.0, 288.0
-top = 328.0
-shoulder_width = 0.12
-
-
-def program(source):
-    code = source.split('void main()', 1)[0]
-    fragment = header + code + """
-uniform vec3 u_TestRay;
-void main()
-{
-    float distance = max(gl_FragCoord.x - 0.5, u_ViewInfo.x);
-    float depth = (1.0 - u_ViewInfo.x / distance) / (1.0 - u_ViewInfo.x / u_ViewInfo.y);
-    out_Color = vec4(hazeOpacity(depth, u_TestRay, 1.0), 0.0, 0.0, 1.0);
-}
-"""
+def compile_mode(mode):
+    source = (shader_dir/'norwayfog_fp.glsl').read_text()
+    assert source.count('varying vec3 var_NorwayFogPosition;') == 1
+    source = source.replace('varying vec3 var_NorwayFogPosition;',
+        'uniform vec3 u_ProbeOrigin;\n'
+        '#define var_NorwayFogPosition (u_ProbeOrigin + vec3((gl_FragCoord.x - 0.5) * 4.0, 0.0, 0.0))')
+    header = f'#version 150\n#define USE_WOLF_FOG_{mode}\nout vec4 out_Color;\n#define gl_FragColor out_Color\n'
     return compileProgram(compileShader(vertex, GL.GL_VERTEX_SHADER),
-                          compileShader(fragment, GL.GL_FRAGMENT_SHADER), validate=False)
+                          compileShader(header+source, GL.GL_FRAGMENT_SHADER), validate=False)
 
-
-def sweep(shader, origin, direction, fade):
+def run(shader, zone, fog):
     GL.glUseProgram(shader)
     uniforms = {
-        'u_ViewInfo': (4.0, 4096.0, 0.0, 0.0),
-        'u_ViewOrigin': origin,
-        'u_TestRay': direction,
-        'u_NorwayHazeZone': (0.0, 0.0, 0.0, top),
-        'u_NorwayHazeParams': (radius, density, *fade),
-        'u_Color': (0.30, 0.35, 0.44, opacity_cap),
+        'u_ProbeOrigin': (0.0, 0.0, 109.0),
+        'u_ViewOrigin': (0.0, 0.0, 109.0),
+        'u_FogDistance': (1.0, 0.0, 0.0, 0.0),
+        'u_FogDepth': fog,
+        'u_NorwayHazeZone': zone,
+        'u_NorwayHazeParams': (2368.0, 0.00030, 32.0, 288.0),
+        'u_Color': rgba,
     }
     for name, values in uniforms.items():
-        location = GL.glGetUniformLocation(shader, name)
+        loc = GL.glGetUniformLocation(shader, name)
         setter = GL.glUniform3f if len(values) == 3 else GL.glUniform4f
-        setter(location, *values)
-    index = GL.glGetAttribLocation(shader, 'attr_Position')
+        setter(loc, *values)
+    index = GL.glGetAttribLocation(shader,'attr_Position')
     GL.glEnableVertexAttribArray(index)
-    GL.glVertexAttribPointer(index, 2, GL.GL_FLOAT, False, 0, pixels)
-    GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+    GL.glVertexAttribPointer(index,2,GL.GL_FLOAT,False,0,pixels)
+    GL.glDrawArrays(GL.GL_TRIANGLE_STRIP,0,4)
     GL.glDisableVertexAttribArray(index)
-    return np.frombuffer(GL.glReadPixels(0, 0, width, 1, GL.GL_RGBA, GL.GL_FLOAT), dtype='f4').reshape(-1, 4)[:, 0]
+    out = np.frombuffer(GL.glReadPixels(0,0,width,1,GL.GL_RGBA,GL.GL_FLOAT),dtype='f4').reshape(-1,4)
+    assert np.allclose(out[:,0:3], rgba[0:3], rtol=0.0, atol=1e-6)
+    return out[:,3]
 
-
-def reference(origin, direction):
-    # Independent trapezoid integral at 1/16 unit, including the full near ramp.
-    distance = np.arange(0, 16 * (width - 1) + 1) / 16
-    points = np.asarray(origin) + distance[:, None] * direction
-    z = np.clip(points[:, 2] / top, 0.0, 1.0)
-    xy = points[:, :2] / radius
-    radial = np.maximum(1.0 - np.sum(xy**2, axis=1), 0.0)
-    t = np.clip((distance - start) / (end - start), 0.0, 1.0)
-    profile = 6.75 * z * (1.0 - z)**2 * radial**2 * t**2 * (3.0 - 2.0 * t)
-    integral = np.r_[0.0, np.cumsum((profile[:-1] + profile[1:]) / 32)][::16]
-    raw = 1.0 - np.exp(-density * integral)
-    shoulder_start = opacity_cap - shoulder_width
-    t = np.clip((raw - shoulder_start) / (2.0 * shoulder_width), 0.0, 1.0)
-    return np.minimum(raw, shoulder_start) + shoulder_width * t * (2.0 - t)
-
-
-candidate = program((shader_dir/'norwayhaze_fp.glsl').read_text())
-cases = ((np.array((0.0, 0.0, top / 3)), (1.0, 0.0, 0.0)),
-         (np.array((-650.0, 300.0, 40.0)), (0.984, 0.051, 0.170)))
-for origin, direction in cases:
-    ray = np.array(direction) / np.linalg.norm(direction)
-    actual = sweep(candidate, origin, ray, (start, end))
-    expected = reference(origin, ray)
-    assert np.max(np.abs(actual - expected)) < 0.00012
-    assert np.max(np.abs(np.diff(actual, n=2))) < 0.00008
-    assert float(np.min(np.diff(actual))) > -0.000012
-    assert actual[64] < 0.003 and actual[960] > 0.30
-    print('Opacity sweep:', ' '.join(f'{i}u={actual[i]:.4f}' for i in (64, 128, 224, 320, 512, 960)))
-
-if len(sys.argv) > 2:
-    original = program(Path(sys.argv[2]).read_text())
-    origin, direction = cases[0]
-    old = sweep(original, origin, direction, (160.0, 320.0))
-    new = sweep(candidate, origin, direction, (start, end))
-    old_jump, new_jump = (np.max(np.abs(np.diff(curve, n=2))) for curve in (old, new))
-    assert new_jump < old_jump * 0.2
-    print(f'Peak change of slope: {old_jump:.8f} before, {new_jump:.8f} after.')
+outside = (0.0, 10000.0, 0.0, 328.0)
+at_floor = (0.0, 0.0, 0.0, 328.0)
+no_anchor = (0.0, 0.0, 0.0, 0.0)
+for mode, fog in (('LINEAR', (0.0,2700.0,1.0,0.0)), ('EXPONENTIAL',(0.0,5.0,0.001,0.0))):
+    shader = compile_mode(mode)
+    baseline = run(shader, outside, fog)
+    assert np.array_equal(run(shader, no_anchor, fog), baseline)
+    actual = run(shader, at_floor, fog)
+    if mode == 'LINEAR':
+        t = np.clip(positions / 2700.0, 0.0, 1.0)
+        expected = t*t*(3.0-2.0*t)
+        assert np.all(actual[positions>=2700] == 1.0)
+        assert abs(actual[675] - actual[674]) < 1e-5
+    else:
+        expected = 1.0 - np.exp(-0.001 * positions)
+    assert np.allclose(baseline, expected, rtol=0.0, atol=2e-6)
+    assert actual[0] == 0.0 and actual[16] < 0.07
+    assert np.all(np.diff(actual) >= -1e-6) and np.all((actual >= 0.0)&(actual <= 1.0))
+    assert 0.04 < actual[200] - baseline[200] < 0.24
+    print(mode, 'stock color, smooth distance opacity, bounded local contribution and no cumulative tint')
