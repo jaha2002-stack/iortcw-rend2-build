@@ -18,15 +18,15 @@ def flash_rgb(weapon, x, y):
     radius = math.hypot(x, y)
     angle = math.atan2(y, x)
     if weapon == 'mp40':
-        lengths = (0.76, 0.57, 0.65, 0.45, 0.70)
+        lengths = (0.77, 0.62, 0.71, 0.51, 0.72)
         directions = (0.22, 1.44, 2.68, 3.84, 5.16)
-        core = gaussian(math.hypot(x / 1.08, y), 0.137)
-        fringe = gaussian(radius, 0.255) * 0.54
+        core = gaussian(math.hypot(x / 1.12, y), 0.090)
+        fringe = gaussian(radius, 0.215) * 0.19
     else:
-        lengths = (0.51, 0.42, 0.48)
+        lengths = (0.59, 0.42, 0.51)
         directions = (0.42, 2.50, 4.56)
-        core = gaussian(math.hypot(x, y / 1.14), 0.120)
-        fringe = gaussian(radius, 0.212) * 0.61
+        core = gaussian(math.hypot(x, y / 1.22), 0.095)
+        fringe = gaussian(radius, 0.180) * 0.21
 
     fingers = 0.0
     for direction, length in zip(directions, lengths):
@@ -34,13 +34,15 @@ def flash_rgb(weapon, x, y):
         across = radius * math.sin(angle - direction)
         if along > 0.0:
             taper = max(1.0 - along / length, 0.0)
-            fingers += 0.58 * taper**1.8 * gaussian(across, 0.055 + 0.09 * taper)
+            taper = min(taper * 2.4, 1.0)
+            root = min(1.0, along / 0.19)
+            fingers += 0.75 * root * taper**1.2 * gaussian(across, 0.028 + 0.045 * taper)
 
     edge = max(0.0, min(1.0, (0.88 - radius) / 0.22))
     flicker = 0.93 + 0.04 * math.sin(17.0 * x + 10.0 * y) * math.cos(21.0 * y - 5.0 * x)
     warm = (fingers + fringe) * flicker
     return tuple(round(255 * min(1.0, max(0.0, edge * (core * near + warm * far))))
-                 for near, far in ((1.16, 0.96), (0.95, 0.40), (0.70, 0.085)))
+                 for near, far in ((1.11, 0.99), (0.92, 0.53), (0.69, 0.145)))
 
 
 def tga(weapon):
