@@ -1,0 +1,113 @@
+name: DarkWolf Rend2 Norway Valley Fog V2 Clean Production
+
+on:
+  push:
+    branches: [release/dw-norway-valley-fog-v2-clean-20261215]
+    paths:
+      - '.github/workflows/DW_NORWAY_VALLEY_FOG_V2_CLEAN_PRODUCTION.yml'
+      - 'integration/norway-valley-fog-production/**'
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify the accepted test and the previous production baseline
+        run: |
+          while read -r run sha; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" |
+              jq -e --arg sha "$sha" '.status=="completed" and .conclusion=="success" and .head_sha==$sha'
+          done <<'RUNS'
+          48968270482 525801209a94196a1ff7051175147f4212f8acfe
+          49529024541 26e8781b0affb9ca076382c6ec3a29699d17c9d3
+          RUNS
+          mkdir incoming source
+          gh release download darkwolf-norway-railing-fog-clean-production-20261212 \
+            -R "$GITHUB_REPOSITORY" -p '*Clean_Production_Win64.zip' -p '*Exact_Source.tar.gz' -D incoming
+          gh release download dw-norway-valley-fog-v2-test-20261215 \
+            -R "$GITHUB_REPOSITORY" -p '*Test_Win64.zip' -p '*Exact_Source.tar.gz' -D incoming
+          mv incoming/DarkWolf_Rend2_Norway_Railing_Fog_Clean_Production_Win64.zip incoming/base.zip
+          mv incoming/DarkWolf_Rend2_Norway_Railing_Fog_Exact_Source.tar.gz incoming/base-source.tar.gz
+          mv incoming/DarkWolf_Rend2_Norway_Valley_Fog_V2_Test_Win64.zip incoming/test.zip
+          mv incoming/DarkWolf_Rend2_Norway_Valley_Fog_V2_Exact_Source.tar.gz incoming/test-source.tar.gz
+          cat <<'SUMS' | sha256sum -c
+          4b782139915a8fbb786b3b2208528efa5a577720be12298181472c2016c95a05  incoming/base.zip
+          2f5026ab2c83c5d59ee375533e40a9a99284517ebc4dd88867de0ee52161e9d6  incoming/base-source.tar.gz
+          68eb2934aae210e4bc566edced575f06e5d8d89a6a46f5643cb741dafe4237b4  incoming/test.zip
+          bac7af73dba853ff9d7a7189b792287df2ef4d7abbda8eb631f7d5457183ae6b  incoming/test-source.tar.gz
+          df893080f1abfb4ca9f3d260a2c7ba317217eb4be5ff095eb4c0551e15f1b793  integration/norway-valley-haze/renderer.patch
+          SUMS
+          tar xzf incoming/base-source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+          git -C source init -q
+          git -C source apply --whitespace=error-all "$PWD/integration/norway-valley-haze/renderer.patch"
+      - name: Check the source and package the accepted runtime
+        run: |
+          python3 -B integration/gameplay-freeze/check-sun-query.py source
+          python3 -B integration/gameplay-freeze/check-flare-errors.py source
+          python3 -B integration/performance-december/check-shadow-pool.py source
+          python3 -B integration/forcesun-transition/check.py source
+          python3 -B integration/norway-valley-fog-production/package.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Norway_Valley_Fog_V2_Clean_Production
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+
+  release:
+    needs: package
+    if: github.repository == 'jaha2002-stack/iortcw-rend2-build' && github.ref == 'refs/heads/release/dw-norway-valley-fog-v2-clean-20261215'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: darkwolf-norway-valley-fog-v2-clean-production-20261215
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: DarkWolf_Rend2_Norway_Valley_Fog_V2_Clean_Production
+          path: dist
+      - name: Publish verified Clean Production archives
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          jq -e --arg tag "$TAG" --arg sha "$GITHUB_SHA" --argjson run "$GITHUB_RUN_ID" \
+            '.production_tag==$tag and .promotion_commit==$sha and .promotion_run==$run and
+             .tested_build_run==49529024541 and .renderer_byte_identical_to_test and
+             (.runtime_recompiled|not)' dist/PRODUCTION_MANIFEST.json
+          releases_api="repos/$GITHUB_REPOSITORY/releases"
+          id="$(gh api --paginate "$releases_api?per_page=100" | jq -r --arg tag "$TAG" '.[]|select(.tag_name==$tag)|.id')"
+          if [ -z "$id" ]; then
+            id="$(gh api --method POST "$releases_api" -f tag_name="$TAG" \
+              -f target_commitish="$GITHUB_SHA" -F draft=true -F prerelease=false \
+              -f name='DarkWolf Rend2 — Norway Valley Fog V2 Clean Production Win64' \
+              -F body=@dist/PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md --jq .id)"
+          fi
+          test -n "$id"
+          api="$releases_api/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha'
+          for file in dist/*; do
+            name="$(basename "$file")"
+            sum="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            if ! gh api "$api" | jq -e --arg name "$name" 'any(.assets[]; .name==$name)' >/dev/null; then
+              gh api --method POST "https://uploads.github.com/$api/assets?name=$name" \
+                -H 'Content-Type: application/octet-stream' --input "$file" --jq .name
+            fi
+            gh api "$api" | jq -e --arg name "$name" --arg digest "$sum" \
+              'any(.assets[]; .name==$name and .digest==$digest and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=false -f make_latest=false --jq .html_url
+          gh api "$api" | jq -e '(.draft|not) and (.prerelease|not) and (.assets|length)==5'
