@@ -1,0 +1,575 @@
+diff --git a/SP/Makefile b/SP/Makefile
+index c4ee47b..4287ab6 100644
+--- a/SP/Makefile
++++ b/SP/Makefile
+@@ -1925,6 +1925,8 @@ Q3R2STRINGOBJ = \
+   $(B)/rend2/glsl/shadowmask_vp.o \
+   $(B)/rend2/glsl/volumetricsun_fp.o \
+   $(B)/rend2/glsl/volumetricsun_vp.o \
++  $(B)/rend2/glsl/norwayhaze_fp.o \
++  $(B)/rend2/glsl/norwayhaze_vp.o \
+   $(B)/rend2/glsl/volumetriclocal_fp.o \
+   $(B)/rend2/glsl/volumetriclocal_upscale_fp.o \
+   $(B)/rend2/glsl/volumetriclocal_vp.o \
+diff --git a/SP/code/rend2/glsl/norwayhaze_fp.glsl b/SP/code/rend2/glsl/norwayhaze_fp.glsl
+new file mode 100644
+index 0000000..b6d1d66
+--- /dev/null
++++ b/SP/code/rend2/glsl/norwayhaze_fp.glsl
+@@ -0,0 +1,115 @@
++uniform sampler2D u_TextureMap;
++#if defined(DW_NORWAY_HAZE_MSAA)
++uniform sampler2DMS u_ScreenDepthMap;
++#else
++uniform sampler2D u_ScreenDepthMap;
++#endif
++
++uniform vec3 u_ViewOrigin;
++uniform vec4 u_ViewInfo;            // near, far, MSAA samples, reserved
++uniform vec4 u_NorwayHazeZone;      // centre xy, base z, top z
++uniform vec4 u_NorwayHazeParams;    // radius, density, foreground start and end
++uniform vec4 u_Color;               // linear haze tint, maximum opacity
++
++varying vec2 var_Tex;
++varying vec3 var_Ray;
++
++float hazeProfile(vec3 point, vec3 stepAlongRay, float t)
++{
++    vec3 p = point + stepAlongRay * t;
++    float height = clamp(p.z, 0.0, 1.0);
++    float above = 1.0 - height;
++    float centre = max(1.0 - dot(p.xy, p.xy), 0.0);
++    return 6.75 * height * above * above * centre * centre;
++}
++
++float hazeOpacity(float depth, vec3 ray, float rayScale)
++{
++    // The weapon uses depth range 0..0.3. Clear sky has no opaque receiver.
++    if (depth <= 0.30001 || depth >= 0.999999)
++        return 0.0;
++
++    float surfaceDistance = rayScale * u_ViewInfo.x /
++        (1.0 - depth * (1.0 - u_ViewInfo.x / u_ViewInfo.y));
++    float start = u_NorwayHazeParams.z;
++    float end = surfaceDistance;
++    if (end <= start)
++        return 0.0;
++
++    vec3 extents = vec3(u_NorwayHazeParams.xx, u_NorwayHazeZone.w - u_NorwayHazeZone.z);
++    vec3 point = (u_ViewOrigin - u_NorwayHazeZone.xyz) / extents;
++    vec3 stepAlongRay = ray / extents;
++
++    // Intersect the horizontal cylinder in world distance and the vertical slab.
++    float a = dot(stepAlongRay.xy, stepAlongRay.xy);
++    float c = dot(point.xy, point.xy) - 1.0;
++    if (a > 1.0e-14)
++    {
++        float b = dot(point.xy, stepAlongRay.xy);
++        float discriminant = b * b - a * c;
++        if (discriminant <= 0.0)
++            return 0.0;
++        float radius = sqrt(discriminant);
++        start = max(start, (-b - radius) / a);
++        end = min(end, (-b + radius) / a);
++    }
++    else if (c >= 0.0)
++        return 0.0;
++
++    if (abs(stepAlongRay.z) > 1.0e-8)
++    {
++        vec2 slab = (vec2(0.0, 1.0) - point.z) / stepAlongRay.z;
++        start = max(start, min(slab.x, slab.y));
++        end = min(end, max(slab.x, slab.y));
++    }
++    else if (point.z <= 0.0 || point.z >= 1.0)
++        return 0.0;
++
++    if (end <= start)
++        return 0.0;
++
++    // The product of the vertical and radial profiles is degree seven on
++    // this interval. The four Gauss-Legendre nodes integrate it exactly.
++    float middle = 0.5 * (end + start);
++    float halfLength = 0.5 * (end - start);
++    float outerNode = 0.8611363116 * halfLength;
++    float innerNode = 0.3399810436 * halfLength;
++    float integral = halfLength * (
++        0.3478548451 * (hazeProfile(point, stepAlongRay, middle - outerNode) +
++                        hazeProfile(point, stepAlongRay, middle + outerNode)) +
++        0.6521451549 * (hazeProfile(point, stepAlongRay, middle - innerNode) +
++                        hazeProfile(point, stepAlongRay, middle + innerNode)));
++    float distanceFade = smoothstep(u_NorwayHazeParams.z, u_NorwayHazeParams.w, surfaceDistance);
++    return min(1.0 - exp(-u_NorwayHazeParams.y * integral), u_Color.a) * distanceFade;
++}
++
++void main()
++{
++    vec4 scene = texture2D(u_TextureMap, var_Tex);
++    ivec2 pixel = ivec2(gl_FragCoord.xy);
++    float rayScale = length(var_Ray);
++    vec3 ray = var_Ray / rayScale;
++    float scale = 1.0;
++
++#if defined(DW_NORWAY_HAZE_MSAA)
++    // Use the nearest covered surface, never room depth behind a thin rail.
++    // Scale at sky edges to avoid painting clear sky with terrain haze.
++    int samples = int(u_ViewInfo.z);
++    float depth = 1.0;
++    float covered = 0.0;
++    for (int i = 0; i < 32; ++i)
++    {
++        if (i >= samples)
++            break;
++        float sampleDepth = texelFetch(u_ScreenDepthMap, pixel, i).r;
++        depth = min(depth, sampleDepth);
++        covered += sampleDepth < 0.999999 ? 1.0 : 0.0;
++    }
++    scale = covered / float(samples);
++#else
++    float depth = texelFetch(u_ScreenDepthMap, pixel, 0).r;
++#endif
++
++    float amount = scale * hazeOpacity(depth, ray, rayScale);
++    gl_FragColor = vec4(mix(scene.rgb, u_Color.rgb, amount), scene.a);
++}
+diff --git a/SP/code/rend2/glsl/norwayhaze_vp.glsl b/SP/code/rend2/glsl/norwayhaze_vp.glsl
+new file mode 100644
+index 0000000..f0e5d0b
+--- /dev/null
++++ b/SP/code/rend2/glsl/norwayhaze_vp.glsl
+@@ -0,0 +1,19 @@
++attribute vec4 attr_Position;
++attribute vec4 attr_TexCoord0;
++
++uniform mat4 u_ModelViewProjectionMatrix;
++uniform vec3 u_ViewForward;
++uniform vec3 u_ViewLeft;
++uniform vec3 u_ViewUp;
++uniform vec4 u_SunViewRect;
++
++varying vec2 var_Tex;
++varying vec3 var_Ray;
++
++void main()
++{
++    gl_Position = u_ModelViewProjectionMatrix * vec4(attr_Position.xyz, 1.0);
++    var_Tex = attr_TexCoord0.xy;
++    vec2 ndc = 2.0 * (var_Tex - u_SunViewRect.xy) / u_SunViewRect.zw - 1.0;
++    var_Ray = u_ViewForward - ndc.x * u_ViewLeft + ndc.y * u_ViewUp;
++}
+diff --git a/SP/code/rend2/tr_backend.c b/SP/code/rend2/tr_backend.c
+index 0edd0a6..c721571 100644
+--- a/SP/code/rend2/tr_backend.c
++++ b/SP/code/rend2/tr_backend.c
+@@ -10570,6 +10570,92 @@ static void RB_DWFinalPolish(FBO_t *srcFbo, ivec4_t srcBox)
+ 		FBO_FastBlit(outputFbo, srcBox, srcFbo, srcBox, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+ }
+ 
++static qboolean RB_NorwayHazeInLiquid(const world_t *world, const vec3_t origin)
++{
++	const norwayHazeLiquid_t *volume;
++	for (volume = world->norwayHazeLiquids; volume; volume = volume->next)
++	{
++		int i;
++		for (i = 0; i < volume->numPlanes; ++i)
++		{
++			const cplane_t *plane = volume->planes[i];
++			if (DotProduct(origin, plane->normal) > plane->dist)
++				break;
++		}
++		if (i == volume->numPlanes)
++			return qtrue;
++	}
++	return qfalse;
++}
++
++static void RB_NorwayHaze(FBO_t *srcFbo, ivec4_t srcBox)
++{
++	static unsigned int reportedBspHash;
++	shaderProgram_t *shader;
++	vec4_t viewInfo, rect;
++	vec3_t axis;
++	vec4_t tint = { 0.30f, 0.35f, 0.44f, 0.48f };
++	const vec4_t params = { 2368.0f, 0.00185f, 160.0f, 320.0f };
++	float xmax, ymax;
++	int samples = 0;
++
++	if (!r_dwNorwayHaze->integer || !r_hdr->integer || !tr.world ||
++	    tr.world->norwayHazeZone[3] <= tr.world->norwayHazeZone[2] ||
++	    !srcFbo || !srcFbo->colorImage[0] || !tr.renderDepthImage || !tr.volumetricFullresFbo ||
++	    backEnd.viewParms.targetFbo || backEnd.viewParms.isPortal || backEnd.viewParms.isMirror ||
++	    backEnd.viewParms.stereoFrame != STEREO_CENTER ||
++	    (backEnd.viewParms.flags & (VPF_ORTHOGRAPHIC | VPF_SHADOWMAP | VPF_DEPTHSHADOW)) ||
++	    (backEnd.refdef.rdflags & (RDF_NOWORLDMODEL | RDF_HYPERSPACE | RDF_SKYBOXPORTAL |
++	                              RDF_DRAWINGSKY | RDF_SNOOPERVIEW)) ||
++	    backEnd.viewParms.zFar <= r_znear->value || srcBox[2] <= 0 || srcBox[3] <= 0 ||
++	    RB_NorwayHazeInLiquid(tr.world, backEnd.viewParms.or.origin))
++		return;
++
++	// In this engine RDF_UNDERWATER shares the normal main-view sky bit.
++	// Use world liquid brushes for the camera test instead.
++	shader = &tr.norwayHazeShader;
++	if (tr.norwayHazeMsaaShader.program && srcFbo == tr.msaaResolveFbo &&
++	    tr.volumetricCoverageDepthTexture && tr.volumetricCoverageSamples >= 2 &&
++	    tr.volumetricCoverageSamples <= 32)
++	{
++		shader = &tr.norwayHazeMsaaShader;
++		samples = tr.volumetricCoverageSamples;
++	}
++	if (!shader->program)
++		return;
++
++	RB_FarPlaneExtents(1.0f, backEnd.viewParms.fovX, backEnd.viewParms.fovY, &xmax, &ymax);
++	VectorSet4(viewInfo, r_znear->value, backEnd.viewParms.zFar, (float)samples, 0.0f);
++	VectorSet4(rect, srcBox[0] / (float)srcFbo->width, srcBox[1] / (float)srcFbo->height,
++		srcBox[2] / (float)srcFbo->width, srcBox[3] / (float)srcFbo->height);
++	GLSL_BindProgram(shader);
++	GLSL_SetUniformVec3(shader, UNIFORM_VIEWORIGIN, backEnd.viewParms.or.origin);
++	GLSL_SetUniformVec3(shader, UNIFORM_VIEWFORWARD, backEnd.viewParms.or.axis[0]);
++	VectorScale(backEnd.viewParms.or.axis[1], xmax, axis);
++	GLSL_SetUniformVec3(shader, UNIFORM_VIEWLEFT, axis);
++	VectorScale(backEnd.viewParms.or.axis[2], ymax, axis);
++	GLSL_SetUniformVec3(shader, UNIFORM_VIEWUP, axis);
++	GLSL_SetUniformVec4(shader, UNIFORM_VIEWINFO, viewInfo);
++	GLSL_SetUniformVec4(shader, UNIFORM_SUNVIEWRECT, rect);
++	GLSL_SetUniformVec4(shader, UNIFORM_NORWAYHAZEZONE, tr.world->norwayHazeZone);
++	GLSL_SetUniformVec4(shader, UNIFORM_NORWAYHAZEPARAMS, params);
++	if (samples)
++		GL_BindMultiTexture(GL_TEXTURE0 + TB_NORMALMAP, GL_TEXTURE_2D_MULTISAMPLE, tr.volumetricCoverageDepthTexture);
++	else
++		GL_BindToTMU(tr.renderDepthImage, TB_NORMALMAP);
++
++	// The existing full-resolution volumetric scratch has no scene depth
++	// attachment. Copy only color back to the main target.
++	FBO_Blit(srcFbo, srcBox, NULL, tr.volumetricFullresFbo, srcBox, shader, tint, 0);
++	FBO_FastBlit(tr.volumetricFullresFbo, srcBox, srcFbo, srcBox, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++	if (reportedBspHash != tr.world->fixtureBspHash)
++	{
++		reportedBspHash = tr.world->fixtureBspHash;
++		ri.Printf(PRINT_ALL, "DW_NORWAY_HAZE_ACTIVE map=norway bsp=%08x coverageSamples=%d radius=%.0f\n",
++			reportedBspHash, samples, params[0]);
++	}
++}
++
+ const void *RB_PostProcess(const void *data)
+ {
+ 	const postProcessCommand_t *cmd = data;
+@@ -10785,6 +10871,8 @@ const void *RB_PostProcess(const void *data)
+ 
+ 	if (srcFbo)
+ 	{
++		RB_NorwayHaze(srcFbo, srcBox);
++
+ 		// DARKWOLF_SUN_VOLUMETRIC_V0_3: production HDR volumetric pass.
+ 		tr.volumetricSunPerfRaymarchThisFrame = 0; // DARKWOLF_SUN_VOLUMETRIC_PERF_ISOLATION_V0_3
+ 		if (r_volumetricSun->integer) {
+diff --git a/SP/code/rend2/tr_bsp.c b/SP/code/rend2/tr_bsp.c
+index 631e78f..2c6ca8a 100644
+--- a/SP/code/rend2/tr_bsp.c
++++ b/SP/code/rend2/tr_bsp.c
+@@ -2900,6 +2900,158 @@ RE_LoadWorldMap
+ Called directly from cgame
+ =================
+ */
++// A Norway-only zone attached to the balcony material used by the stock map.
++// Read it from the active BSP so repackaged maps use their own coordinates.
++static float R_NorwayHazeGroundAt(const world_t *world, float x, float y, float low, float high)
++{
++	float best = low;
++	int i;
++	for (i = 0; i < world->numWorldSurfaces; ++i)
++	{
++		const msurface_t *surface = &world->surfaces[i];
++		const shader_t *shader = surface->shader;
++		const vec3_t *bounds = surface->cullinfo.bounds;
++		const srfBspSurface_t *mesh;
++		int j;
++		if (!(surface->cullinfo.type & CULLINFO_BOX) || !shader || shader->isSky ||
++		    shader->sort != SS_OPAQUE || (shader->contentFlags & (CONTENTS_WATER | CONTENTS_SLIME | CONTENTS_LAVA | CONTENTS_FOG)) ||
++		    bounds[0][0] > x || bounds[1][0] < x || bounds[0][1] > y || bounds[1][1] < y ||
++		    bounds[1][2] <= best || bounds[0][2] > high)
++			continue;
++
++		if (*surface->data != SF_FACE && *surface->data != SF_GRID && *surface->data != SF_TRIANGLES)
++			continue;
++
++		mesh = (const srfBspSurface_t *)surface->data;
++		for (j = 0; j + 2 < mesh->numIndexes; j += 3)
++		{
++			const float *a = mesh->verts[mesh->indexes[j]].xyz;
++			const float *b = mesh->verts[mesh->indexes[j + 1]].xyz;
++			const float *c = mesh->verts[mesh->indexes[j + 2]].xyz;
++			vec3_t ab, ac, normal;
++			float u, v, z;
++			VectorSubtract(b, a, ab);
++			VectorSubtract(c, a, ac);
++			CrossProduct(ab, ac, normal);
++			// A near-vertical triangle is a wall, not a ground sample.
++			if (fabsf(normal[2]) < 0.001f || normal[2] * normal[2] < 0.36f * DotProduct(normal, normal))
++				continue;
++			u = ((x - a[0]) * ac[1] - (y - a[1]) * ac[0]) / normal[2];
++			v = (ab[0] * (y - a[1]) - ab[1] * (x - a[0])) / normal[2];
++			if (u < 0.0f || v < 0.0f || u + v > 1.0f)
++				continue;
++			z = a[2] + u * ab[2] + v * ac[2];
++			if (z > best && z <= high)
++				best = z;
++		}
++	}
++	return best;
++}
++
++static void R_LoadNorwayHazeLiquids(world_t *world, const lump_t *brushes, const lump_t *sides)
++{
++	const dbrush_t *brush = (const void *)(fileBase + brushes->fileofs);
++	const dbrushside_t *side = (const void *)(fileBase + sides->fileofs);
++	const int numBrushes = brushes->filelen / sizeof(*brush);
++	const int numSides = sides->filelen / sizeof(*side);
++	int i;
++	for (i = 0; i < numBrushes; ++i)
++	{
++		int shader = LittleLong(brush[i].shaderNum);
++		int first = LittleLong(brush[i].firstSide);
++		int count = LittleLong(brush[i].numSides);
++		int j;
++		norwayHazeLiquid_t *volume;
++		if (shader < 0 || shader >= world->numShaders || first < 0 || count < 4 ||
++		    count > numSides || first > numSides - count ||
++		    !(world->shaders[shader].contentFlags & (CONTENTS_WATER | CONTENTS_SLIME | CONTENTS_LAVA)))
++			continue;
++		for (j = 0; j < count; ++j)
++		{
++			int plane = LittleLong(side[first + j].planeNum);
++			if (plane < 0 || plane >= world->numplanes)
++				break;
++		}
++		if (j != count)
++			continue;
++
++		volume = ri.Hunk_Alloc(sizeof(*volume) + count * sizeof(volume->planes[0]), h_low);
++		volume->numPlanes = count;
++		for (j = 0; j < count; ++j)
++			volume->planes[j] = &world->planes[LittleLong(side[first + j].planeNum)];
++		volume->next = world->norwayHazeLiquids;
++		world->norwayHazeLiquids = volume;
++	}
++}
++
++static void R_LoadNorwayHazeZone(world_t *world, const lump_t *brushes, const lump_t *sides)
++{
++	static const vec2_t offsets[] = {
++		{ 320, 0 }, { -320, 0 }, { 0, 320 }, { 0, -320 },
++		{ 320, 320 }, { -320, 320 }, { 320, -320 }, { -320, -320 },
++		{ 640, 0 }, { -640, 0 }, { 0, 640 }, { 0, -640 }
++	};
++	const msurface_t *anchor = NULL;
++	float widest = 0.0f, heights[ARRAY_LEN(offsets)];
++	float floor, deck, x, y, low;
++	int i, count = 0;
++
++	if (Q_stricmp(world->baseName, "norway"))
++		return;
++
++	for (i = 0; i < world->numWorldSurfaces; ++i)
++	{
++		const msurface_t *surface = &world->surfaces[i];
++		const vec3_t *bounds = surface->cullinfo.bounds;
++		float span, rise;
++		if (!(surface->cullinfo.type & CULLINFO_BOX) ||
++		    !surface->shader || Q_stricmp(surface->shader->name, "textures/alpha/chateau_c08"))
++			continue;
++		span = MAX(bounds[1][0] - bounds[0][0], bounds[1][1] - bounds[0][1]);
++		rise = bounds[1][2] - bounds[0][2];
++		if (span >= 48.0f && span <= 768.0f && rise >= 16.0f && rise <= 152.0f && span > widest)
++		{
++			widest = span;
++			anchor = surface;
++		}
++	}
++	if (!anchor)
++	{
++		ri.Printf(PRINT_ALL, "DW_NORWAY_HAZE_ZONE map=norway bsp=%08x status=no-railing-anchor\n",
++			world->fixtureBspHash);
++		return;
++	}
++
++	x = 0.5f * (anchor->cullinfo.bounds[0][0] + anchor->cullinfo.bounds[1][0]);
++	y = 0.5f * (anchor->cullinfo.bounds[0][1] + anchor->cullinfo.bounds[1][1]);
++	deck = anchor->cullinfo.bounds[0][2];
++	low = deck - 1024.0f;
++	for (i = 0; i < ARRAY_LEN(offsets); ++i)
++	{
++		float z = R_NorwayHazeGroundAt(world, x + offsets[i][0], y + offsets[i][1], low, deck - 80.0f);
++		int slot = count;
++		if (z <= low)
++			continue;
++		while (slot > 0 && heights[slot - 1] > z)
++		{
++			heights[slot] = heights[slot - 1];
++			--slot;
++		}
++		heights[slot] = z;
++		++count;
++	}
++
++	// Favor the lower ground around the tower. A small or modified BSP may
++	// offer too few receivers and can still use the balcony-relative profile.
++	floor = count >= 3 ? heights[count / 3] : deck - 300.0f;
++	VectorSet4(world->norwayHazeZone, x, y, floor - 104.0f, MIN(deck - 58.0f, floor + 224.0f));
++	R_LoadNorwayHazeLiquids(world, brushes, sides);
++	ri.Printf(PRINT_ALL,
++		"DW_NORWAY_HAZE_ZONE map=norway bsp=%08x anchor=%d xy=(%.1f %.1f) floor=%.1f top=%.1f deck=%.1f samples=%d\n",
++		world->fixtureBspHash, (int)(anchor - world->surfaces), x, y, floor,
++		world->norwayHazeZone[3], deck, count);
++}
++
+ void RE_LoadWorldMap( const char *name ) {
+ 	int			i;
+ 	long		fileLength;
+@@ -3027,6 +3179,7 @@ void RE_LoadWorldMap( const char *name ) {
+ 	R_LoadNodesAndLeafs (&header->lumps[LUMP_NODES], &header->lumps[LUMP_LEAFS]);
+ 	ri.Cmd_ExecuteText( EXEC_NOW, "updatescreen\n" );
+ 	R_LoadSubmodels (&header->lumps[LUMP_MODELS]);
++	R_LoadNorwayHazeZone(&s_worldData, &header->lumps[LUMP_BRUSHES], &header->lumps[LUMP_BRUSHSIDES]);
+ 	ri.Cmd_ExecuteText( EXEC_NOW, "updatescreen\n" );
+ 	R_LoadVisibility( &header->lumps[LUMP_VISIBILITY] );
+ 	ri.Cmd_ExecuteText( EXEC_NOW, "updatescreen\n" );
+diff --git a/SP/code/rend2/tr_glsl.c b/SP/code/rend2/tr_glsl.c
+index c79409c..687e662 100644
+--- a/SP/code/rend2/tr_glsl.c
++++ b/SP/code/rend2/tr_glsl.c
+@@ -58,6 +58,8 @@ extern const char *fallbackShader_shadowfill_vp;
+ extern const char *fallbackShader_shadowfill_fp;
+ extern const char *fallbackShader_shadowmask_vp;
+ extern const char *fallbackShader_shadowmask_fp;
++extern const char *fallbackShader_norwayhaze_vp;
++extern const char *fallbackShader_norwayhaze_fp;
+ extern const char *fallbackShader_volumetricsun_vp; // DARKWOLF_SUN_VOLUMETRIC_V0_3
+ extern const char *fallbackShader_volumetricsun_fp;
+ extern const char *fallbackShader_volumetriclocal_vp; // DARKWOLF_LOCAL_VOLUMETRIC_V0_1
+@@ -163,6 +165,8 @@ static uniformInfo_t uniformsInfo[] =
+ 
+ 	{ "u_ViewInfo",        GLSL_VEC4 },
+ 	{ "u_SunViewRect",     GLSL_VEC4 },
++	{ "u_NorwayHazeZone",  GLSL_VEC4 },
++	{ "u_NorwayHazeParams",GLSL_VEC4 },
+ 	{ "u_LocalViewRect",   GLSL_VEC4 },
+ 	{ "u_LocalCoverageInfo", GLSL_VEC3 },
+ 	{ "u_ViewOrigin",      GLSL_VEC3 },
+@@ -1086,6 +1090,21 @@ static void DW_InitGlassShader(void) {
+     GLSL_FinishGPUShader(sp);
+     ri.Printf(PRINT_ALL,"DW Glass V1 shader READY\n");
+ }
++static void GLSL_InitNorwayHazeProgram(shaderProgram_t *program, const char *name, const char *defines)
++{
++	if (!GLSL_InitGPUShaderInternal(program, name, ATTR_POSITION | ATTR_TEXCOORD, qtrue,
++		defines, qtrue, fallbackShader_norwayhaze_vp, fallbackShader_norwayhaze_fp, qtrue))
++	{
++		ri.Printf(PRINT_WARNING, "DW_NORWAY_HAZE unavailable program=%s\n", name);
++		return;
++	}
++
++	GLSL_InitUniforms(program);
++	GLSL_SetUniformInt(program, UNIFORM_TEXTUREMAP, TB_COLORMAP);
++	GLSL_SetUniformInt(program, UNIFORM_SCREENDEPTHMAP, TB_NORMALMAP);
++	GLSL_FinishGPUShader(program);
++}
++
+ void GLSL_InitGPUShaders(void)
+ {
+ 	int             startTime, endTime;
+@@ -1714,6 +1733,14 @@ void GLSL_InitGPUShaders(void)
+ 	numEtcShaders++;
+ 
+ 
++	// These optional programs support a live switch in the Norway main view.
++	if (r_hdr->integer && tr.volumetricFullresFbo && QGL_VERSION_ATLEAST(3, 0))
++	{
++		GLSL_InitNorwayHazeProgram(&tr.norwayHazeShader, "norwayhaze", "");
++		if (tr.volumetricCoverageDepthTexture)
++			GLSL_InitNorwayHazeProgram(&tr.norwayHazeMsaaShader, "norwayhaze_msaa", "#define DW_NORWAY_HAZE_MSAA\n");
++	}
++
+ 	// DARKWOLF_SUN_VOLUMETRIC_V0_3
+ 	if (r_volumetricSun->integer)
+ 	{
+@@ -1945,6 +1972,8 @@ void GLSL_ShutdownGPUShaders(void)
+ 		GLSL_DeleteGPUShader(&tr.calclevels4xShader[i]);
+ 
+ 	GLSL_DeleteGPUShader(&tr.shadowmaskShader);
++	GLSL_DeleteGPUShader(&tr.norwayHazeShader);
++	GLSL_DeleteGPUShader(&tr.norwayHazeMsaaShader);
+ 	GLSL_DeleteGPUShader(&tr.volumetricSunCoverageShader);
+ 	GLSL_DeleteGPUShader(&tr.volumetricSunShader); // DARKWOLF_SUN_VOLUMETRIC_V0_3
+ 	GLSL_DeleteGPUShader(&tr.volumetricLocalShader); // DARKWOLF_LOCAL_VOLUMETRIC_V0_1
+diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+index 452781d..bc5af84 100644
+--- a/SP/code/rend2/tr_init.c
++++ b/SP/code/rend2/tr_init.c
+@@ -431,6 +431,7 @@ cvar_t *r_dwA2C;
+ cvar_t *r_dwAlphaCutoutEdgeFix;
+ cvar_t *r_dwWorldCutoutAA;
+ cvar_t *r_dwNorwayRailingFogFix;
++cvar_t *r_dwNorwayHaze;
+ cvar_t *r_dwLut;
+ cvar_t *r_dwLutStrength;
+ cvar_t *r_dwLutMode;
+@@ -2188,6 +2189,8 @@ void R_Register( void ) {
+ 	ri.Cvar_CheckRange(r_dwWorldCutoutAA, 0, 2, qtrue);
+ 	r_dwNorwayRailingFogFix = ri.Cvar_Get("r_dwNorwayRailingFogFix", "1", CVAR_TEMP);
+ 	ri.Cvar_CheckRange(r_dwNorwayRailingFogFix, 0, 1, qtrue);
++	r_dwNorwayHaze = ri.Cvar_Get("r_dwNorwayHaze", "0", CVAR_TEMP);
++	ri.Cvar_CheckRange(r_dwNorwayHaze, 0, 1, qtrue);
+ 	ri.Cvar_CheckRange(r_dwLut, 0, 1, qtrue);
+ 	ri.Cvar_CheckRange(r_dwLutStrength, 0.0f, 1.0f, qfalse);
+ 	ri.Cvar_CheckRange(r_dwLutMode, 0, 2, qtrue);
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index c77321a..a121986 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -922,6 +922,8 @@ typedef enum
+ 
+ 	UNIFORM_VIEWINFO, // znear, zfar, width/2, height/2
+ 	UNIFORM_SUNVIEWRECT,
++	UNIFORM_NORWAYHAZEZONE,
++	UNIFORM_NORWAYHAZEPARAMS,
+ 	UNIFORM_LOCALVIEWRECT,
+ 	UNIFORM_LOCALCOVERAGEINFO,
+ 	UNIFORM_VIEWORIGIN,
+@@ -1453,12 +1455,20 @@ typedef struct {
+ 	int			numSurfaces;
+ } bmodel_t;
+ 
++typedef struct norwayHazeLiquid_s {
++	struct norwayHazeLiquid_s *next;
++	int numPlanes;
++	const cplane_t *planes[];
++} norwayHazeLiquid_t;
++
+ typedef struct {
+ 	char		name[MAX_QPATH];		// ie: maps/tim_dm2.bsp
+ 	char		baseName[MAX_QPATH];	// ie: tim_dm2
+ 
+ 	int			dataSize;
+ 	unsigned int fixtureBspHash;
++	vec4_t norwayHazeZone; // xy centre, base and top. A flat interval is inactive.
++	norwayHazeLiquid_t *norwayHazeLiquids;
+ 
+ 	int			numShaders;
+ 	dshader_t	*shaders;
+@@ -2001,6 +2011,7 @@ typedef struct {
+ 	GLuint volumetricCoverageDepthTexture;
+ 	int volumetricCoverageSamples;
+ 	shaderProgram_t volumetricSunCoverageShader;
++	shaderProgram_t norwayHazeShader, norwayHazeMsaaShader;
+ 	shaderProgram_t volumetricSunShader; // DARKWOLF_SUN_VOLUMETRIC_V0_3
+ 	shaderProgram_t volumetricLocalShader; // DARKWOLF_LOCAL_VOLUMETRIC_V0_1
+ 	shaderProgram_t volumetricLocalCoverageShader;
+@@ -2259,6 +2270,7 @@ extern cvar_t *r_dwA2C;
+ extern cvar_t *r_dwAlphaCutoutEdgeFix;
+ extern cvar_t *r_dwWorldCutoutAA;
+ extern cvar_t *r_dwNorwayRailingFogFix;
++extern cvar_t *r_dwNorwayHaze;
+ extern cvar_t *r_dwLut;
+ extern cvar_t *r_dwLutStrength;
+ extern cvar_t *r_dwLutMode;
