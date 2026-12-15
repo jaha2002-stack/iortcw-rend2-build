@@ -1,0 +1,222 @@
+diff --git a/SP/code/cgame/cg_local.h b/SP/code/cgame/cg_local.h
+index a3c62c1..ff8d6eb 100644
+--- a/SP/code/cgame/cg_local.h
++++ b/SP/code/cgame/cg_local.h
+@@ -283,6 +283,7 @@ typedef struct centity_s {
+ 	qboolean currentValid;          // true if cg.frame holds this entity
+ 
+ 	int muzzleFlashTime;                // move to playerEntity?
++	int muzzleFlashWeapon;
+ 	int overheatTime;
+ 	int previousEvent;
+ 	int previousEventSequence;              // Ridah
+@@ -647,6 +648,7 @@ typedef struct weaponInfo_s {
+ 	qhandle_t weaponModel[W_NUM_TYPES];
+ 	qhandle_t wpPartModels[W_NUM_TYPES][W_MAX_PARTS];
+ 	qhandle_t flashModel[W_NUM_TYPES];
++	qhandle_t dwMuzzleFlashShader;
+ 	qhandle_t modModel[W_NUM_TYPES];        // like the scope for the rifles
+ //----(SA) end
+ 
+@@ -1761,6 +1763,8 @@ extern vmCvar_t cg_dlightExplosionRadiusScale;
+ extern vmCvar_t cg_dlightExplosionIntensityScale;
+ extern vmCvar_t cg_dlightMuzzleRadiusScale;
+ extern vmCvar_t cg_dlightMuzzleIntensityScale;
++extern vmCvar_t cg_dwMuzzleFlash;
++extern vmCvar_t cg_dwMuzzleLight;
+ extern vmCvar_t cg_dlightElectricRadiusScale;
+ extern vmCvar_t cg_dlightElectricIntensityScale;
+ // Xlabs-only supplemental Tesla door glow; editable and archived.
+diff --git a/SP/code/cgame/cg_main.c b/SP/code/cgame/cg_main.c
+index c24ebb7..f614634 100644
+--- a/SP/code/cgame/cg_main.c
++++ b/SP/code/cgame/cg_main.c
+@@ -238,6 +238,8 @@ vmCvar_t cg_dlightExplosionRadiusScale;
+ vmCvar_t cg_dlightExplosionIntensityScale;
+ vmCvar_t cg_dlightMuzzleRadiusScale;
+ vmCvar_t cg_dlightMuzzleIntensityScale;
++vmCvar_t cg_dwMuzzleFlash;
++vmCvar_t cg_dwMuzzleLight;
+ vmCvar_t cg_dlightElectricRadiusScale;
+ vmCvar_t cg_dlightElectricIntensityScale;
+ // DARKWOLF_XLABS_TESLA_DOOR_LIGHT_V1: live CVar defaults, not read-only.
+@@ -541,6 +543,8 @@ cvarTable_t cvarTable[] = {
+ 	{ &cg_dlightExplosionIntensityScale, "cg_dlightExplosionIntensityScale", "1.28", CVAR_ARCHIVE },
+ 	{ &cg_dlightMuzzleRadiusScale, "cg_dlightMuzzleRadiusScale", "1.10", CVAR_ARCHIVE },
+ 	{ &cg_dlightMuzzleIntensityScale, "cg_dlightMuzzleIntensityScale", "1.18", CVAR_ARCHIVE },
++	{ &cg_dwMuzzleFlash, "cg_dwMuzzleFlash", "0", CVAR_TEMP },
++	{ &cg_dwMuzzleLight, "cg_dwMuzzleLight", "0", CVAR_TEMP },
+ 	{ &cg_dlightElectricRadiusScale, "cg_dlightElectricRadiusScale", "1.24", CVAR_ARCHIVE },
+ 	{ &cg_dlightElectricIntensityScale, "cg_dlightElectricIntensityScale", "1.32", CVAR_ARCHIVE },
+ 	// These apply only to Xlabs ET_TESLA_EF entities without a native DLIGHT.
+diff --git a/SP/code/cgame/cg_snapshot.c b/SP/code/cgame/cg_snapshot.c
+index 41343c9..60898ad 100644
+--- a/SP/code/cgame/cg_snapshot.c
++++ b/SP/code/cgame/cg_snapshot.c
+@@ -46,6 +46,7 @@ static void CG_ResetEntity( centity_t *cent ) {
+ 	// RF, not needed for wolf
+ 	// DHM - Nerve :: Wolf is now using this.
+ 	cent->previousEvent = 0;
++	cent->muzzleFlashWeapon = WP_NONE;
+ 	// RF, disabled this, since we clear events out now in g_main.c, this is redundant, and actually
+ 	// causes "double-door-sound" syndrome if a door is triggered and heard, and then comes into view before
+ 	// it has timed out in g_main.c, therefore playing the sound again, since it thinks it hasn't processed this
+diff --git a/SP/code/cgame/cg_weapons.c b/SP/code/cgame/cg_weapons.c
+index 4483736..2f7fcd2 100644
+--- a/SP/code/cgame/cg_weapons.c
++++ b/SP/code/cgame/cg_weapons.c
+@@ -1424,6 +1424,7 @@ void CG_RegisterWeapon( int weaponNum ) {
+ 		break;
+ 
+ 	case WP_LUGER:
++		weaponInfo->dwMuzzleFlashShader = trap_R_RegisterShader( "effects/dw_muzzle_v1/luger" );
+ 		MAKERGB( weaponInfo->flashDlightColor, 1.0, 0.6, 0.23 );
+ 
+ 		weaponInfo->switchSound[0] = trap_S_RegisterSound( "sound/weapons/luger/silencerremove.wav" );   //----(SA)	added
+@@ -1568,6 +1569,7 @@ void CG_RegisterWeapon( int weaponNum ) {
+ 		weaponInfo->ejectBrassFunc=CG_MachineGunEjectBrass; break;
+ 
+ 	case WP_MP40:
++		weaponInfo->dwMuzzleFlashShader = trap_R_RegisterShader( "effects/dw_muzzle_v1/mp40" );
+ 		MAKERGB( weaponInfo->flashDlightColor, 1.0, 0.6, 0.23 );
+ 		weaponInfo->flashSound[0] = trap_S_RegisterSound( "sound/weapons/mp40/mp40f1.wav" );
+ 		weaponInfo->flashEchoSound[0] = trap_S_RegisterSound( "sound/weapons/mp40/mp40e1.wav" );
+@@ -2879,6 +2881,26 @@ static void DW_V161ApplyWeaponPosition( int weaponNum, vec3_t origin ) {
+ 
+ static qboolean debuggingweapon = qfalse;
+ 
++static float CG_DWMuzzlePulse( int age, int hold, int duration ) {
++	float phase;
++
++	if ( age < 0 || age >= duration ) {
++		return 0.0f;
++	}
++	if ( age <= hold ) {
++		return 1.0f;
++	}
++	phase = (float)( duration - age ) / ( duration - hold );
++	return phase * phase * ( 3.0f - 2.0f * phase );
++}
++
++static qboolean CG_DWMuzzleClear( const vec3_t start, const vec3_t end, int entityNum ) {
++	trace_t trace;
++
++	CG_Trace( &trace, start, NULL, NULL, end, entityNum, MASK_SOLID );
++	return !trace.startsolid && !trace.allsolid && trace.fraction == 1.0f;
++}
++
+ void CG_AddPlayerWeapon( refEntity_t *parent, playerState_t *ps, centity_t *cent ) {
+ 
+ 	refEntity_t gun;
+@@ -2896,6 +2918,9 @@ void CG_AddPlayerWeapon( refEntity_t *parent, playerState_t *ps, centity_t *cent
+ 	qboolean drawpart, drawrealweap;
+ 	int i;
+ 	qboolean isPlayer;
++	qboolean muzzlePilot, newFlash, newLight;
++	int flashAge;
++	float flashPulse = 0.0f, lightPulse = 0.0f;
+ 
+ 	// (SA) might as well have this check consistant throughout the routine
+ 	isPlayer = (qboolean)( cent->currentState.clientNum == cg.snap->ps.clientNum );
+@@ -3256,14 +3281,43 @@ void CG_AddPlayerWeapon( refEntity_t *parent, playerState_t *ps, centity_t *cent
+ 		flash.hModel = weapon->flashModel[W_TP_MODEL];
+ 	}
+ 
++	flashAge = cg.time - cent->muzzleFlashTime;
++	muzzlePilot = ( weaponNum == WP_MP40 || weaponNum == WP_LUGER );
++	newFlash = muzzlePilot && cg_dwMuzzleFlash.integer == 1 && flash.hModel && weapon->dwMuzzleFlashShader;
++	newLight = muzzlePilot && cg_dwMuzzleLight.integer == 1;
++	if ( cent->muzzleFlashWeapon == weaponNum && ( newFlash || newLight ) ) {
++		if ( newFlash ) {
++			flashPulse = CG_DWMuzzlePulse( flashAge, 12, weaponNum == WP_MP40 ? 46 : 40 );
++		}
++		if ( newLight ) {
++			lightPulse = CG_DWMuzzlePulse( flashAge, 12, weaponNum == WP_MP40 ? 56 : 50 );
++		}
++	}
++	if ( ( flashPulse > 0.0f || lightPulse > 0.0f ) && !DW_V161TagExists( &gun, "tag_flash" ) ) {
++		newFlash = newLight = qfalse;
++		flashPulse = lightPulse = 0.0f;
++	}
++
+ 	angles[YAW]     = 0;
+ 	angles[PITCH]   = 0;
+ 	angles[ROLL]    = crandom() * 10;
++	if ( flashPulse > 0.0f ) {
++		// Hold the orientation of the flash from this event through the entire pulse.
++		unsigned int seed = (unsigned int)cent->muzzleFlashTime * 1664525u +
++			(unsigned int)cent->currentState.number * 1013904223u;
++		angles[ROLL] = (float)( ( seed >> 16 ) & 31u ) - 15.5f;
++	}
+ 	AnglesToAxis( angles, flash.axis );
+ 
+ 	if ( ps && weaponNum == WP_DW_MP44 ) CG_PositionRotatedEntityOnTag( &flash, &gun, "tag_weapon" );
+ 	else CG_PositionRotatedEntityOnTag( &flash, &gun, "tag_flash" );
+ 
++	if ( ( flashPulse > 0.0f || lightPulse > 0.0f ) &&
++		 !CG_DWMuzzleClear( ps ? cg.refdef.vieworg : gun.origin, flash.origin, cent->currentState.number ) ) {
++		// A clipped viewmodel can put its tag on the far side of solid geometry.
++		flashPulse = lightPulse = 0.0f;
++	}
++
+ 	// store this position for other cgame elements to access
+ 	cent->pe.gunRefEnt = gun;
+ 	cent->pe.gunRefEntFrame = cg.clientFrame;
+@@ -3309,7 +3363,7 @@ void CG_AddPlayerWeapon( refEntity_t *parent, playerState_t *ps, centity_t *cent
+ 		}
+ 
+ 		// impulse flash
+-		if ( cg.time - cent->muzzleFlashTime > MUZZLE_FLASH_TIME ) {
++		if ( flashAge > MUZZLE_FLASH_TIME && flashPulse <= 0.0f && lightPulse <= 0.0f ) {
+ 			// Ridah, blue ignition flame if not firing flamer
+ 			if ( weaponNum != WP_FLAMETHROWER && weaponNum != WP_TESLA ) {
+ 				return;
+@@ -3351,7 +3405,22 @@ void CG_AddPlayerWeapon( refEntity_t *parent, playerState_t *ps, centity_t *cent
+ 	}
+ 
+ 
+-	if ( flash.hModel ) {
++	if ( newFlash ) {
++		if ( flashPulse > 0.0f ) {
++			float ads = ps && weaponNum == WP_MP40 ? CG_DWADSFrac() : 0.0f;
++			float width = ( weaponNum == WP_MP40 ? 0.82f : 0.69f ) * ( 1.0f - 0.28f * ads );
++			int shade = (int)( 255.0f * flashPulse * ( 1.0f - 0.35f * ads ) + 0.5f );
++
++			flash.customShader = weapon->dwMuzzleFlashShader;
++			flash.shaderRGBA[0] = flash.shaderRGBA[1] = flash.shaderRGBA[2] = shade;
++			flash.shaderRGBA[3] = 255;
++			VectorScale( flash.axis[0], weaponNum == WP_MP40 ? 1.35f : 1.04f, flash.axis[0] );
++			VectorScale( flash.axis[1], width, flash.axis[1] );
++			VectorScale( flash.axis[2], width, flash.axis[2] );
++			flash.nonNormalizedAxes = qtrue;
++			trap_R_AddRefEntityToScene( &flash );
++		}
++	} else if ( flash.hModel ) {
+ 		if ( weaponNum != WP_FLAMETHROWER && weaponNum != WP_TESLA ) {    //Ridah, hide the flash also for now
+ 			// RF, changed this so the muzzle flash stays onscreen for long enough to be seen
+ 			if ( cg.time - cent->muzzleFlashTime < MUZZLE_FLASH_TIME ) {
+@@ -3368,7 +3437,15 @@ void CG_AddPlayerWeapon( refEntity_t *parent, playerState_t *ps, centity_t *cent
+ 
+ 	if ( ps || cg.renderingThirdPerson || !isPlayer ) {
+ 
+-		if ( firing ) {
++		if ( newLight ) {
++			if ( lightPulse > 0.0f ) {
++				// One existing effect-light source; the envelope shapes RGB only.
++				float strength = lightPulse * ( weaponNum == WP_MP40 ? 1.30f : 1.22f );
++				CG_AddEffectLightToScene( flash.origin, 216.0f,
++					weapon->flashDlightColor[0] * strength, weapon->flashDlightColor[1] * strength,
++					weapon->flashDlightColor[2] * strength, 0, CG_EFFECTLIGHT_MUZZLE );
++			}
++		} else if ( firing && ( !muzzlePilot || flashAge <= MUZZLE_FLASH_TIME ) ) {
+ 			// Ridah, Flamethrower effect
+ 			CG_FlamethrowerFlame( cent, flash.origin );
+ 
+@@ -5272,6 +5349,7 @@ void CG_FireWeapon( centity_t *cent ) {
+ 	// mark the entity as muzzle flashing, so when it is added it will
+ 	// append the flash to the weapon model
+ 	cent->muzzleFlashTime = cg.time;
++	cent->muzzleFlashWeapon = ent->weapon;
+ 
+ 	// RF, kick angles
+ 	if ( ent->number == cg.snap->ps.clientNum ) {
