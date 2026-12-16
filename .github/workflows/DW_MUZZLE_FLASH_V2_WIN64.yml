@@ -1,0 +1,121 @@
+name: DarkWolf Rend2 Muzzle Flash V2 Test Win64
+
+on:
+  push:
+    branches: [test/dw-muzzle-flash-v2-20261216]
+    paths:
+      - '.github/workflows/DW_MUZZLE_FLASH_V2_WIN64.yml'
+      - 'integration/muzzle-flash-v2/**'
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify the accepted V1 run and apply the client patch
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49541274717" | jq -e '
+            .status == "completed" and .head_sha == "5cea78fd3142a1b285e8247c2c57d5e614984e43"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49541274717/jobs" |
+            jq -e 'any(.jobs[]; .name == "build" and .conclusion == "success")'
+          mkdir incoming source
+          gh release download dw-muzzle-flash-v1-shape-test-20261215 \
+            -R "$GITHUB_REPOSITORY" -p '*Test_Win64.zip' -p '*Exact_Source.tar.gz' -D incoming
+          mv incoming/*Test_Win64.zip incoming/base.zip
+          mv incoming/*Exact_Source.tar.gz incoming/source.tar.gz
+          cat <<'SUMS' | sha256sum -c
+          38d2d11eec67f7aada5455903d4c04c8a76f5b8cd750adaebf9d19765c812df8  incoming/base.zip
+          4ca0c0fedd78e8a4663045e1170526d875d780957c40df79e8486da26813a105  incoming/source.tar.gz
+          SUMS
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+          git -C source init -q
+          git -C source apply --whitespace=error-all "$PWD/integration/muzzle-flash-v2/cgame.patch"
+          python3 -B integration/muzzle-flash-v2/check.py source
+      - name: Install the Win64 toolchain
+        run: |
+          opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20
+                -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${opts[@]}" update
+          sudo apt-get "${opts[@]}" install -y --no-install-recommends build-essential \
+            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64
+      - name: Compile the Win64 client module
+        run: |
+          mkdir -p logs
+          make -C source/SP -j4 release VERSION=1.51d-SP_DarkWolf-Lamp-Control-V12-Exact-Visible \
+            PLATFORM=mingw32 ARCH=x86_64 BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 \
+            BUILD_GAME_QVM=0 BUILD_BASEGAME=1 BUILD_RENDERER_REND2=1 USE_RENDERER_DLOPEN=1 \
+            CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix \
+            WINDRES=x86_64-w64-mingw32-windres > logs/win64.log 2>&1 \
+            || { tail -150 logs/win64.log; exit 1; }
+          find source/SP/build/release-mingw32-x86_64 -name cgame_sp_x64.dll -type f \
+            -exec x86_64-w64-mingw32-strip --strip-debug {} +
+      - name: Package the Win64 test and Exact Source
+        run: |
+          python3 -B integration/muzzle-flash-v2/package.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Muzzle_Flash_V2_Test_Win64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: Muzzle_Flash_V2_Build_Log
+          path: logs/win64.log
+          if-no-files-found: ignore
+
+  publish:
+    needs: build
+    if: github.repository == 'jaha2002-stack/iortcw-rend2-build' && github.ref == 'refs/heads/test/dw-muzzle-flash-v2-20261216'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-muzzle-flash-v2-test-20261216
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: DarkWolf_Rend2_Muzzle_Flash_V2_Test_Win64
+          path: dist
+      - name: Publish the checked Win64 prerelease
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          jq -e --arg sha "$GITHUB_SHA" --argjson run "$GITHUB_RUN_ID" \
+            '.test_commit==$sha and .test_run==$run and .base_run==49541274717 and .clean_production_run==49532760626' dist/TEST_MANIFEST.json
+          releasesApi="repos/$GITHUB_REPOSITORY/releases"
+          id="$(gh api --paginate "$releasesApi?per_page=100" | jq -r --arg tag "$TAG" '.[]|select(.tag_name==$tag)|.id')"
+          if [ -z "$id" ]; then
+            id="$(gh api --method POST "$releasesApi" -f tag_name="$TAG" \
+              -f target_commitish="$GITHUB_SHA" -F draft=true -F prerelease=true \
+              -f name='DarkWolf Rend2 — Muzzle Flash V2 Test Win64' \
+              -F body=@dist/MUZZLE_FLASH_V2_REPORT_RU.md --jq .id)"
+          fi
+          test -n "$id"
+          api="repos/$GITHUB_REPOSITORY/releases/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha'
+          for file in dist/*; do
+            name="$(basename "$file")"
+            sum="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            if ! gh api "$api" | jq -e --arg name "$name" 'any(.assets[]; .name==$name)' >/dev/null; then
+              gh api --method POST "https://uploads.github.com/$api/assets?name=$name" \
+                -H 'Content-Type: application/octet-stream' --input "$file" --jq .name
+            fi
+            gh api "$api" | jq -e --arg name "$name" --arg digest "$sum" '
+              any(.assets[]; .name==$name and .digest==$digest and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url

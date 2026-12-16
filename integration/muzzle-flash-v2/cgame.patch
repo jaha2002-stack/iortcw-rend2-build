@@ -1,0 +1,681 @@
+diff --git a/SP/code/cgame/cg_ents.c b/SP/code/cgame/cg_ents.c
+index 4dbb828..e45f8e1 100644
+--- a/SP/code/cgame/cg_ents.c
++++ b/SP/code/cgame/cg_ents.c
+@@ -699,8 +699,10 @@ static void CG_General( centity_t *cent ) {
+ 	}
+ 
+ 	// add to refresh list
+-	trap_R_AddRefEntityToScene( &ent );
+-	DarkWolf_AddCharredOverlay( &ent, s1 );
++	if ( !CG_DWServerMuzzle( cent, &ent ) ) {
++		trap_R_AddRefEntityToScene( &ent );
++		DarkWolf_AddCharredOverlay( &ent, s1 );
++	}
+ 
+ 	memcpy( &cent->refEnt, &ent, sizeof( refEntity_t ) );
+ }
+@@ -3169,8 +3171,7 @@ static void CG_Mover( centity_t *cent ) {
+ 			AnglesToAxis( angles, flash.axis );
+ 			CG_PositionRotatedEntityOnTag( &flash, &ent, "tag_gun1" );
+ 
+-			trap_R_AddRefEntityToScene( &flash );
+-			CG_AddEffectLightToScene( flash.origin, 200 + ( rand() & 31 ), 1.0, 0.6, 0.23, 0, CG_EFFECTLIGHT_MUZZLE );
++			CG_DWAircraftMuzzle( cent, &flash, 0 );
+ 
+ 			memset( &flash, 0, sizeof( flash ) );
+ 			flash.renderfx = ent.shadowPlane;
+@@ -3180,8 +3181,7 @@ static void CG_Mover( centity_t *cent ) {
+ 			AnglesToAxis( angles, flash.axis );
+ 			CG_PositionRotatedEntityOnTag( &flash, &ent, "tag_gun02" );
+ 
+-			trap_R_AddRefEntityToScene( &flash );
+-			CG_AddEffectLightToScene( flash.origin, 200 + ( rand() & 31 ), 1.0, 0.6, 0.23, 0, CG_EFFECTLIGHT_MUZZLE );
++			CG_DWAircraftMuzzle( cent, &flash, 1 );
+ 		}
+ 	}
+ 
+diff --git a/SP/code/cgame/cg_flamethrower.c b/SP/code/cgame/cg_flamethrower.c
+index 334c838..47b0522 100644
+--- a/SP/code/cgame/cg_flamethrower.c
++++ b/SP/code/cgame/cg_flamethrower.c
+@@ -1334,10 +1334,11 @@ void CG_AddFlameToScene( flameChunk_t *fHead ) {
+ 			// Apply the envelope AFTER the original minimum radius and pulse.
+ 			// As in accepted body-fire V3, radius squared and RGB both fade.
+ 			if (streamFade > 0.0f) {
++				float intensity = (cg_dwMuzzleLight.integer == 1 ? 1.14f : 1.0f) * streamFade;
+ 				CG_AddEffectLightToScene( selectedFireLightOrigin,
+ 					(90 + lightSize) * sqrtf(streamFade),
+-					0.94f * alpha * streamFade, 0.57f * alpha * streamFade,
+-					0.20f * alpha * streamFade, 0, CG_EFFECTLIGHT_FIRE );
++					0.94f * alpha * intensity, 0.57f * alpha * intensity,
++					0.20f * alpha * intensity, 0, CG_EFFECTLIGHT_FIRE );
+ 			}
+ 		}
+ 	}
+diff --git a/SP/code/cgame/cg_local.h b/SP/code/cgame/cg_local.h
+index ff8d6eb..125538e 100644
+--- a/SP/code/cgame/cg_local.h
++++ b/SP/code/cgame/cg_local.h
+@@ -284,6 +284,7 @@ typedef struct centity_s {
+ 
+ 	int muzzleFlashTime;                // move to playerEntity?
+ 	int muzzleFlashWeapon;
++	int dwMountedFlashStart;
+ 	int overheatTime;
+ 	int previousEvent;
+ 	int previousEventSequence;              // Ridah
+@@ -410,7 +411,8 @@ typedef enum {
+ 	LE_ZOMBIE_BAT,
+ 	LE_MOVING_TRACER,
+ 	LE_EMITTER,
+-	LE_SPIRIT_VIEWFLASH
++	LE_SPIRIT_VIEWFLASH,
++	LE_DW_MUZZLE
+ } leType_t;
+ 
+ typedef enum {
+@@ -441,6 +443,7 @@ typedef enum {
+ typedef struct localEntity_s {
+ 	struct localEntity_s    *prev, *next;
+ 	leType_t leType;
++	int dwMuzzleStyle;
+ 	int leFlags;
+ 
+ 	int startTime;
+@@ -1186,6 +1189,9 @@ typedef struct {
+ 	qhandle_t zombieLoogie;
+ 	qhandle_t flamebarrel;
+ 	qhandle_t mg42muzzleflash;
++	qhandle_t dwMuzzleBurstModel;
++	qhandle_t dwMuzzleHeavyShader;
++	qhandle_t dwMuzzleLauncherShader;
+ 	//qhandle_t	mg42muzzleflashgg;
+ 	qhandle_t planemuzzleflash;
+ 
+@@ -2059,6 +2065,10 @@ void CG_DrawTracer( vec3_t start, vec3_t finish );
+ 
+ // Rafael
+ void CG_MG42EFX( centity_t *cent );
++void CG_DWRegisterMuzzleMedia( void );
++qboolean CG_DWServerMuzzle( centity_t *cent, refEntity_t *flash );
++void CG_DWAircraftMuzzle( centity_t *cent, refEntity_t *flash, int barrel );
++void CG_DWRenderMuzzleEvent( localEntity_t *effect );
+ 
+ void CG_FLAKEFX( centity_t *cent, int whichgun );
+ 
+diff --git a/SP/code/cgame/cg_localents.c b/SP/code/cgame/cg_localents.c
+index 030c484..0575c19 100644
+--- a/SP/code/cgame/cg_localents.c
++++ b/SP/code/cgame/cg_localents.c
+@@ -1750,6 +1750,9 @@ void CG_AddLocalEntities( void ) {
+ 			CG_AddMoveScaleFade( le );
+ 			break;
+ 
++		case LE_DW_MUZZLE:
++			CG_DWRenderMuzzleEvent( le );
++			break;
+ 		case LE_FADE_RGB:               // teleporters, railtrails
+ 			CG_AddFadeRGB( le );
+ 			break;
+diff --git a/SP/code/cgame/cg_main.c b/SP/code/cgame/cg_main.c
+index f614634..11c1635 100644
+--- a/SP/code/cgame/cg_main.c
++++ b/SP/code/cgame/cg_main.c
+@@ -1543,6 +1543,7 @@ static void CG_RegisterGraphics( void ) {
+ 	//----(SA) end
+ 
+ 	cgs.media.mg42muzzleflash = trap_R_RegisterModel( "models/weapons2/machinegun/mg42_flash.md3" );
++	CG_DWRegisterMuzzleMedia();
+ 	// cgs.media.mg42muzzleflashgg = trap_R_RegisterModel ("models/weapons2/machinegun/mg42_flash_gg.md3" );
+ 
+ 	cgs.media.planemuzzleflash = trap_R_RegisterModel( "models/mapobjects/vehicles/gunflare.md3" );
+diff --git a/SP/code/cgame/cg_snapshot.c b/SP/code/cgame/cg_snapshot.c
+index 60898ad..e8d8ee7 100644
+--- a/SP/code/cgame/cg_snapshot.c
++++ b/SP/code/cgame/cg_snapshot.c
+@@ -47,6 +47,7 @@ static void CG_ResetEntity( centity_t *cent ) {
+ 	// DHM - Nerve :: Wolf is now using this.
+ 	cent->previousEvent = 0;
+ 	cent->muzzleFlashWeapon = WP_NONE;
++	cent->dwMountedFlashStart = -1;
+ 	// RF, disabled this, since we clear events out now in g_main.c, this is redundant, and actually
+ 	// causes "double-door-sound" syndrome if a door is triggered and heard, and then comes into view before
+ 	// it has timed out in g_main.c, therefore playing the sound again, since it thinks it hasn't processed this
+diff --git a/SP/code/cgame/cg_weapons.c b/SP/code/cgame/cg_weapons.c
+index 2f7fcd2..3032450 100644
+--- a/SP/code/cgame/cg_weapons.c
++++ b/SP/code/cgame/cg_weapons.c
+@@ -1175,6 +1175,67 @@ static qboolean CG_ParseWeaponConfig( const char *filename, weaponInfo_t *wi, in
+ }
+ 
+ 
++typedef enum {
++	DWM_NONE,
++	DWM_MP40,
++	DWM_LUGER,
++	DWM_PISTOL,
++	DWM_SMG,
++	DWM_RIFLE,
++	DWM_SHOTGUN,
++	DWM_HEAVY,
++	DWM_SUPPRESSED,
++	DWM_LAUNCHER,
++	DWM_TESLA,
++	DWM_FLAME
++} dwMuzzleStyle_t;
++
++typedef struct {
++	const char *material;
++	int flashDuration, lightDuration;
++	float length, width, brightness;
++	float lightRadius, lightStrength;
++} dwMuzzleStyleInfo_t;
++
++static const dwMuzzleStyleInfo_t dwMuzzleStyles[] = {
++	[DWM_MP40]       = { "mp40",       46, 56, 1.35f, 0.82f, 1.00f, 216, 1.30f },
++	[DWM_LUGER]      = { "luger",      40, 50, 1.04f, 0.69f, 1.00f, 216, 1.22f },
++	[DWM_PISTOL]     = { "pistol",     42, 52, 0.92f, 0.78f, 1.00f, 205, 1.22f },
++	[DWM_SMG]        = { "smg",        45, 55, 1.16f, 0.72f, 0.95f, 216, 1.27f },
++	[DWM_RIFLE]      = { "rifle",      50, 60, 1.48f, 0.94f, 1.00f, 225, 1.34f },
++	[DWM_SHOTGUN]    = { "shotgun",    56, 64, 1.35f, 1.04f, 1.00f, 235, 1.36f },
++	[DWM_HEAVY]      = { "heavy",      45, 49, 1.34f, 0.89f, 1.00f, 224, 1.30f },
++	[DWM_SUPPRESSED] = { "suppressed", 29, 33, 0.50f, 0.42f, 0.57f, 102, 0.33f },
++	[DWM_LAUNCHER]   = { "launcher",   62, 74, 1.38f, 1.03f, 0.98f, 238, 1.36f },
++	[DWM_TESLA]      = { "tesla",      40, 50, 0.62f, 0.65f, 0.64f, 216, 1.13f },
++	[DWM_FLAME]      = { "flame",      40, 50, 0.80f, 0.55f, 0.65f, 216, 1.00f }
++};
++
++static const dwMuzzleStyle_t dwMuzzleWeapons[WP_NUM_WEAPONS] = {
++	[WP_LUGER] = DWM_LUGER, [WP_MP40] = DWM_MP40,
++	[WP_COLT] = DWM_PISTOL, [WP_AKIMBO] = DWM_PISTOL,
++	[WP_THOMPSON] = DWM_SMG, [WP_DW_MP34] = DWM_SMG, [WP_DW_PPSH] = DWM_SMG,
++	[WP_STEN] = DWM_SUPPRESSED, [WP_SILENCER] = DWM_SUPPRESSED, [WP_DW_HDM] = DWM_SUPPRESSED,
++	[WP_MAUSER] = DWM_RIFLE, [WP_GARAND] = DWM_RIFLE, [WP_FG42] = DWM_RIFLE,
++	[WP_SNIPERRIFLE] = DWM_RIFLE, [WP_SNOOPERSCOPE] = DWM_RIFLE, [WP_FG42SCOPE] = DWM_RIFLE,
++	[WP_DW_MP44] = DWM_RIFLE, [WP_DW_BAR] = DWM_RIFLE, [WP_DW_MOSIN] = DWM_RIFLE,
++	[WP_DW_M1GARAND] = DWM_RIFLE, [WP_DW_G43] = DWM_RIFLE,
++	[WP_DW_TT33] = DWM_PISTOL, [WP_DW_DUAL_TT33] = DWM_PISTOL, [WP_DW_REVOLVER] = DWM_PISTOL,
++	[WP_DW_M97] = DWM_SHOTGUN,
++	[WP_VENOM] = DWM_HEAVY, [WP_DW_BROWNING] = DWM_HEAVY, [WP_DW_MG42M] = DWM_HEAVY,
++	[WP_PANZERFAUST] = DWM_LAUNCHER, [WP_TESLA] = DWM_TESLA, [WP_FLAMETHROWER] = DWM_FLAME
++};
++
++static qhandle_t CG_DWMuzzleShader( dwMuzzleStyle_t style ) {
++	return trap_R_RegisterShader( va( "effects/dw_muzzle_v2/%s", dwMuzzleStyles[style].material ) );
++}
++
++void CG_DWRegisterMuzzleMedia( void ) {
++	cgs.media.dwMuzzleBurstModel = trap_R_RegisterModel( "models/dw_muzzle_v2/burst.md3" );
++	cgs.media.dwMuzzleHeavyShader = CG_DWMuzzleShader( DWM_HEAVY );
++	cgs.media.dwMuzzleLauncherShader = CG_DWMuzzleShader( DWM_LAUNCHER );
++}
++
+ /*
+ =================
+ CG_RegisterWeapon
+@@ -1271,6 +1332,10 @@ void CG_RegisterWeapon( int weaponNum ) {
+ 		weaponInfo->weaponMidpoint[i] = mins[i] + 0.5 * ( maxs[i] - mins[i] );
+ 	}
+ 
++	if ( dwMuzzleWeapons[weaponNum] != DWM_NONE ) {
++		weaponInfo->dwMuzzleFlashShader = CG_DWMuzzleShader( dwMuzzleWeapons[weaponNum] );
++	}
++
+ 	weaponInfo->weaponIcon[0] = trap_R_RegisterShader( item->icon );
+ 	weaponInfo->weaponIcon[1] = trap_R_RegisterShader( va( "%s_select", item->icon ) );    // get the 'selected' icon as well
+ 
+@@ -1424,7 +1489,6 @@ void CG_RegisterWeapon( int weaponNum ) {
+ 		break;
+ 
+ 	case WP_LUGER:
+-		weaponInfo->dwMuzzleFlashShader = trap_R_RegisterShader( "effects/dw_muzzle_v1/luger" );
+ 		MAKERGB( weaponInfo->flashDlightColor, 1.0, 0.6, 0.23 );
+ 
+ 		weaponInfo->switchSound[0] = trap_S_RegisterSound( "sound/weapons/luger/silencerremove.wav" );   //----(SA)	added
+@@ -1569,7 +1633,6 @@ void CG_RegisterWeapon( int weaponNum ) {
+ 		weaponInfo->ejectBrassFunc=CG_MachineGunEjectBrass; break;
+ 
+ 	case WP_MP40:
+-		weaponInfo->dwMuzzleFlashShader = trap_R_RegisterShader( "effects/dw_muzzle_v1/mp40" );
+ 		MAKERGB( weaponInfo->flashDlightColor, 1.0, 0.6, 0.23 );
+ 		weaponInfo->flashSound[0] = trap_S_RegisterSound( "sound/weapons/mp40/mp40f1.wav" );
+ 		weaponInfo->flashEchoSound[0] = trap_S_RegisterSound( "sound/weapons/mp40/mp40e1.wav" );
+@@ -2901,11 +2964,59 @@ static qboolean CG_DWMuzzleClear( const vec3_t start, const vec3_t end, int enti
+ 	return !trace.startsolid && !trace.allsolid && trace.fraction == 1.0f;
+ }
+ 
++static void CG_DWDrawMuzzle( refEntity_t *flash, qhandle_t model, qhandle_t shader,
++							const dwMuzzleStyleInfo_t *style, float pulse, float ads ) {
++	float width = style->width * ( 1.0f - 0.28f * ads );
++	int shade = (int)( 255.0f * style->brightness * pulse * ( 1.0f - 0.35f * ads ) + 0.5f );
++
++	if ( shade <= 0 ) {
++		return;
++	}
++	flash->hModel = model;
++	flash->customShader = shader;
++	flash->shaderRGBA[0] = flash->shaderRGBA[1] = flash->shaderRGBA[2] = shade;
++	flash->shaderRGBA[3] = 255;
++	VectorScale( flash->axis[0], style->length, flash->axis[0] );
++	VectorScale( flash->axis[1], width, flash->axis[1] );
++	VectorScale( flash->axis[2], width, flash->axis[2] );
++	flash->nonNormalizedAxes = qtrue;
++	trap_R_AddRefEntityToScene( flash );
++}
++
++static void CG_DWAddMuzzleLight( const vec3_t origin, const dwMuzzleStyleInfo_t *style,
++								const vec3_t color, float pulse, cgEffectLightType_t type ) {
++	float light = style->lightStrength * pulse;
++
++	if ( pulse > 0.0f ) {
++		CG_AddEffectLightToScene( origin, style->lightRadius, color[0] * light,
++			color[1] * light, color[2] * light, 0, type );
++	}
++}
++
++static void CG_DWScopedMuzzleLight( const centity_t *cent ) {
++	const dwMuzzleStyleInfo_t *style = &dwMuzzleStyles[DWM_RIFLE];
++	vec3_t point;
++	float pulse;
++	const vec3_t color = { 1.0f, 0.6f, 0.23f };
++
++	if ( cg_dwMuzzleLight.integer != 1 || cent->muzzleFlashWeapon != cent->currentState.weapon ) {
++		return;
++	}
++	pulse = CG_DWMuzzlePulse( cg.time - cent->muzzleFlashTime, 12, style->lightDuration );
++	if ( pulse <= 0.0f ) {
++		return;
++	}
++	VectorMA( cg.refdef.vieworg, 18.0f, cg.refdef.viewaxis[0], point );
++	if ( CG_DWMuzzleClear( cg.refdef.vieworg, point, cent->currentState.number ) ) {
++		CG_DWAddMuzzleLight( point, style, color, pulse, CG_EFFECTLIGHT_MUZZLE );
++	}
++}
++
+ void CG_AddPlayerWeapon( refEntity_t *parent, playerState_t *ps, centity_t *cent ) {
+ 
+ 	refEntity_t gun;
+ 	refEntity_t barrel;
+-	refEntity_t flash;
++	refEntity_t flash, newMuzzle;
+ 	vec3_t angles;
+ 	weapon_t weaponNum, weapSelect;
+ 	weaponInfo_t    *weapon;
+@@ -2918,7 +3029,11 @@ void CG_AddPlayerWeapon( refEntity_t *parent, playerState_t *ps, centity_t *cent
+ 	qboolean drawpart, drawrealweap;
+ 	int i;
+ 	qboolean isPlayer;
+-	qboolean muzzlePilot, newFlash, newLight;
++	qboolean newFlash, newLight, continuousMuzzle;
++	dwMuzzleStyle_t muzzleStyle;
++	const dwMuzzleStyleInfo_t *muzzleInfo;
++	char *flashTag, *newTag;
++	qhandle_t newModel;
+ 	int flashAge;
+ 	float flashPulse = 0.0f, lightPulse = 0.0f;
+ 
+@@ -2947,6 +3062,9 @@ void CG_AddPlayerWeapon( refEntity_t *parent, playerState_t *ps, centity_t *cent
+ 	if ( weaponNum == WP_SNOOPERSCOPE || weaponNum == WP_SNIPERRIFLE || weaponNum == WP_FG42SCOPE ||
+ 		 weapSelect == WP_SNOOPERSCOPE || weapSelect == WP_SNIPERRIFLE || weapSelect == WP_FG42SCOPE ) {
+ 		if ( isPlayer && !cg.renderingThirdPerson ) {
++			if ( ps && ( weaponNum == WP_SNIPERRIFLE || weaponNum == WP_SNOOPERSCOPE || weaponNum == WP_FG42SCOPE ) ) {
++				CG_DWScopedMuzzleLight( cent );
++			}
+ 			return;
+ 		}
+ 	}
+@@ -3282,20 +3400,49 @@ void CG_AddPlayerWeapon( refEntity_t *parent, playerState_t *ps, centity_t *cent
+ 	}
+ 
+ 	flashAge = cg.time - cent->muzzleFlashTime;
+-	muzzlePilot = ( weaponNum == WP_MP40 || weaponNum == WP_LUGER );
+-	newFlash = muzzlePilot && cg_dwMuzzleFlash.integer == 1 && flash.hModel && weapon->dwMuzzleFlashShader;
+-	newLight = muzzlePilot && cg_dwMuzzleLight.integer == 1;
+-	if ( cent->muzzleFlashWeapon == weaponNum && ( newFlash || newLight ) ) {
++	muzzleStyle = dwMuzzleWeapons[weaponNum];
++	muzzleInfo = &dwMuzzleStyles[muzzleStyle];
++	continuousMuzzle = ( muzzleStyle == DWM_TESLA || muzzleStyle == DWM_FLAME );
++	flashTag = ps && weaponNum == WP_DW_MP44 ? "tag_weapon" : "tag_flash";
++	newTag = flashTag;
++	newModel = ( muzzleStyle == DWM_MP40 || muzzleStyle == DWM_LUGER ) && flash.hModel ?
++		flash.hModel : cgs.media.dwMuzzleBurstModel;
++	newFlash = ( muzzleStyle != DWM_NONE && cg_dwMuzzleFlash.integer == 1 &&
++		newModel && weapon->dwMuzzleFlashShader );
++	newLight = ( muzzleStyle != DWM_NONE && muzzleStyle != DWM_FLAME && cg_dwMuzzleLight.integer == 1 );
++
++	if ( continuousMuzzle ) {
++		// The underlying stream or arc owns firing and environmental hits.
++		if ( firing ) {
++			float pulse = 0.82f + 0.18f * sinf( (float)cg.time * 0.049f );
++			flashPulse = newFlash ? pulse : 0.0f;
++			lightPulse = newLight ? pulse : 0.0f;
++		}
++	} else if ( cent->muzzleFlashWeapon == weaponNum ) {
+ 		if ( newFlash ) {
+-			flashPulse = CG_DWMuzzlePulse( flashAge, 12, weaponNum == WP_MP40 ? 46 : 40 );
++			flashPulse = CG_DWMuzzlePulse( flashAge, 12, muzzleInfo->flashDuration );
+ 		}
+ 		if ( newLight ) {
+-			lightPulse = CG_DWMuzzlePulse( flashAge, 12, weaponNum == WP_MP40 ? 56 : 50 );
++			lightPulse = CG_DWMuzzlePulse( flashAge, 12, muzzleInfo->lightDuration );
+ 		}
+ 	}
+-	if ( ( flashPulse > 0.0f || lightPulse > 0.0f ) && !DW_V161TagExists( &gun, "tag_flash" ) ) {
+-		newFlash = newLight = qfalse;
+-		flashPulse = lightPulse = 0.0f;
++
++	if ( flashPulse > 0.0f || lightPulse > 0.0f ) {
++		// Colt akimbo uses the shot event. The TT-33 viewmodel shares one
++		// weapon ID, so use the post-shot clip parity when a second tag exists.
++		if ( ( weaponNum == WP_AKIMBO && isPlayer && !cent->akimboFire ) ||
++			 ( weaponNum == WP_DW_DUAL_TT33 && ps && ( ps->ammoclip[WP_DW_DUAL_TT33] & 1 ) ) ) {
++			newTag = "tag_flash2";
++		}
++		if ( !DW_V161TagExists( &gun, newTag ) ) {
++			newTag = DW_V161TagExists( &gun, "tag_flash" ) ? "tag_flash" :
++				( DW_V161TagExists( &gun, "tag_muzzle" ) ? "tag_muzzle" : NULL );
++		}
++		if ( !newTag ) {
++			flashPulse = lightPulse = 0.0f;
++			newFlash = newLight = qfalse;
++			newTag = flashTag;
++		}
+ 	}
+ 
+ 	angles[YAW]     = 0;
+@@ -3308,14 +3455,18 @@ void CG_AddPlayerWeapon( refEntity_t *parent, playerState_t *ps, centity_t *cent
+ 		angles[ROLL] = (float)( ( seed >> 16 ) & 31u ) - 15.5f;
+ 	}
+ 	AnglesToAxis( angles, flash.axis );
++	CG_PositionRotatedEntityOnTag( &flash, &gun, flashTag );
+ 
+-	if ( ps && weaponNum == WP_DW_MP44 ) CG_PositionRotatedEntityOnTag( &flash, &gun, "tag_weapon" );
+-	else CG_PositionRotatedEntityOnTag( &flash, &gun, "tag_flash" );
+-
+-	if ( ( flashPulse > 0.0f || lightPulse > 0.0f ) &&
+-		 !CG_DWMuzzleClear( ps ? cg.refdef.vieworg : gun.origin, flash.origin, cent->currentState.number ) ) {
+-		// A clipped viewmodel can put its tag on the far side of solid geometry.
+-		flashPulse = lightPulse = 0.0f;
++	// Keep the legacy transform for smoke and for whichever A/B channel is off.
++	if ( flashPulse > 0.0f || lightPulse > 0.0f ) {
++		newMuzzle = flash;
++		if ( strcmp( newTag, flashTag ) ) {
++			AnglesToAxis( angles, newMuzzle.axis );
++			CG_PositionRotatedEntityOnTag( &newMuzzle, &gun, newTag );
++		}
++		if ( !CG_DWMuzzleClear( ps ? cg.refdef.vieworg : gun.origin, newMuzzle.origin, cent->currentState.number ) ) {
++			flashPulse = lightPulse = 0.0f;
++		}
+ 	}
+ 
+ 	// store this position for other cgame elements to access
+@@ -3388,7 +3539,7 @@ void CG_AddPlayerWeapon( refEntity_t *parent, playerState_t *ps, centity_t *cent
+ 	if ( ps || cg.renderingThirdPerson || !isPlayer ) {
+ 		if ( !cg_paused.integer ) {    // don't add while paused
+ 			if ( weaponNum == WP_STEN || weaponNum == WP_VENOM ) {
+-				if ( cg.time - cent->muzzleFlashTime < 100 ) {
++				if ( flashAge <= MUZZLE_FLASH_TIME ) {
+ //					CG_ParticleImpactSmokePuff (cgs.media.smokeParticleShader, flash.origin);
+ 					CG_ParticleImpactSmokePuffExtended( cgs.media.smokeParticleShader, flash.origin, tv( 0,0,1 ), 8, 500, 8, 20, 30, 0.25f );
+ 				}
+@@ -3407,18 +3558,8 @@ void CG_AddPlayerWeapon( refEntity_t *parent, playerState_t *ps, centity_t *cent
+ 
+ 	if ( newFlash ) {
+ 		if ( flashPulse > 0.0f ) {
+-			float ads = ps && weaponNum == WP_MP40 ? CG_DWADSFrac() : 0.0f;
+-			float width = ( weaponNum == WP_MP40 ? 0.82f : 0.69f ) * ( 1.0f - 0.28f * ads );
+-			int shade = (int)( 255.0f * flashPulse * ( 1.0f - 0.35f * ads ) + 0.5f );
+-
+-			flash.customShader = weapon->dwMuzzleFlashShader;
+-			flash.shaderRGBA[0] = flash.shaderRGBA[1] = flash.shaderRGBA[2] = shade;
+-			flash.shaderRGBA[3] = 255;
+-			VectorScale( flash.axis[0], weaponNum == WP_MP40 ? 1.35f : 1.04f, flash.axis[0] );
+-			VectorScale( flash.axis[1], width, flash.axis[1] );
+-			VectorScale( flash.axis[2], width, flash.axis[2] );
+-			flash.nonNormalizedAxes = qtrue;
+-			trap_R_AddRefEntityToScene( &flash );
++			float ads = ps && CG_DWADSSupportedWeapon( weaponNum ) ? CG_DWADSFrac() : 0.0f;
++			CG_DWDrawMuzzle( &newMuzzle, newModel, weapon->dwMuzzleFlashShader, muzzleInfo, flashPulse, ads );
+ 		}
+ 	} else if ( flash.hModel ) {
+ 		if ( weaponNum != WP_FLAMETHROWER && weaponNum != WP_TESLA ) {    //Ridah, hide the flash also for now
+@@ -3437,36 +3578,30 @@ void CG_AddPlayerWeapon( refEntity_t *parent, playerState_t *ps, centity_t *cent
+ 
+ 	if ( ps || cg.renderingThirdPerson || !isPlayer ) {
+ 
+-		if ( newLight ) {
+-			if ( lightPulse > 0.0f ) {
+-				// One existing effect-light source; the envelope shapes RGB only.
+-				float strength = lightPulse * ( weaponNum == WP_MP40 ? 1.30f : 1.22f );
+-				CG_AddEffectLightToScene( flash.origin, 216.0f,
+-					weapon->flashDlightColor[0] * strength, weapon->flashDlightColor[1] * strength,
+-					weapon->flashDlightColor[2] * strength, 0, CG_EFFECTLIGHT_MUZZLE );
+-			}
+-		} else if ( firing && ( !muzzlePilot || flashAge <= MUZZLE_FLASH_TIME ) ) {
+-			// Ridah, Flamethrower effect
++		if ( firing && ( continuousMuzzle || flashAge <= MUZZLE_FLASH_TIME ) ) {
+ 			CG_FlamethrowerFlame( cent, flash.origin );
+-
+-			// RF, Tesla coil
+ 			CG_PlayerTeslaCoilFire( cent, flash.origin );
++		} else if ( weaponNum == WP_FLAMETHROWER ) {
++			vec3_t ignitionAngles;
++			AxisToAngles( flash.axis, ignitionAngles );
++			CG_FireFlameChunks( cent, flash.origin, ignitionAngles, 1.0, qfalse, 0 );
++		}
+ 
+-			// make a dlight for the flash
+-			if ( weapon->flashDlightColor[0] || weapon->flashDlightColor[1] || weapon->flashDlightColor[2] ) {
+-				// REND2_EFFECT_LIGHTING_V8: classify weapon flash without changing its legacy base values.
+-					CG_AddEffectLightToScene( flash.origin, 200 + ( rand() & 31 ),
+-						weapon->flashDlightColor[0], weapon->flashDlightColor[1], weapon->flashDlightColor[2], 0,
+-						weaponNum == WP_TESLA ? CG_EFFECTLIGHT_WEAPON_TESLA_MUZZLE :
+-						( weaponNum == WP_FLAMETHROWER ? CG_EFFECTLIGHT_FIRE : CG_EFFECTLIGHT_MUZZLE ) ); // DARKWOLF_STAGE11_UNIFIED_ASSET_SHADOW_COVERAGE_V0_1
+-			}
+-		} else {
+-			if ( weaponNum == WP_FLAMETHROWER ) {
+-				vec3_t angles;
+-				AxisToAngles( flash.axis, angles );
+-				CG_FireFlameChunks( cent, flash.origin, angles, 1.0, qfalse, 0 );
++		if ( newLight ) {
++			if ( lightPulse > 0.0f ) {
++				const vec3_t suppressedColor = { 1.0f, 0.55f, 0.23f };
++				const float *color = muzzleStyle == DWM_SUPPRESSED ? suppressedColor : weapon->flashDlightColor;
++				CG_DWAddMuzzleLight( newMuzzle.origin, muzzleInfo, color, lightPulse,
++					muzzleStyle == DWM_TESLA ? CG_EFFECTLIGHT_WEAPON_TESLA_MUZZLE : CG_EFFECTLIGHT_MUZZLE );
+ 			}
++		} else if ( firing && ( continuousMuzzle || flashAge <= MUZZLE_FLASH_TIME ) &&
++			( weapon->flashDlightColor[0] || weapon->flashDlightColor[1] || weapon->flashDlightColor[2] ) ) {
++			CG_AddEffectLightToScene( flash.origin, 200 + ( rand() & 31 ),
++				weapon->flashDlightColor[0], weapon->flashDlightColor[1], weapon->flashDlightColor[2], 0,
++				weaponNum == WP_TESLA ? CG_EFFECTLIGHT_WEAPON_TESLA_MUZZLE :
++				( weaponNum == WP_FLAMETHROWER ? CG_EFFECTLIGHT_FIRE : CG_EFFECTLIGHT_MUZZLE ) );
+ 		}
++
+ 	}
+ }
+ 
+@@ -5104,34 +5239,120 @@ WEAPON EVENTS
+ ===================================================================================================
+ */
+ 
+-// Note to self this is dead code
+-void CG_MG42EFX( centity_t *cent ) {
+-	vec3_t forward;
+-	vec3_t point;
+-	refEntity_t flash;
++// The regular MG42 shot already has a server-authored flash entity. Use its
++// model and origin as the trigger for both effects, including NPC shots.
++qboolean CG_DWServerMuzzle( centity_t *cent, refEntity_t *flash ) {
++	const dwMuzzleStyleInfo_t *style = &dwMuzzleStyles[DWM_HEAVY];
++	const vec3_t color = { 1.0f, 0.6f, 0.23f };
++	qboolean shape = cg_dwMuzzleFlash.integer == 1 &&
++		cgs.media.dwMuzzleHeavyShader && cgs.media.dwMuzzleBurstModel;
++	qboolean light = cg_dwMuzzleLight.integer == 1;
++	int age;
++
++	if ( !( shape || light ) || !cgs.media.mg42muzzleflash ||
++		 cent->currentState.eType != ET_GENERAL || flash->hModel != cgs.media.mg42muzzleflash ) {
++		return qfalse;
++	}
+ 
+-//	trap_S_StartSound( NULL, cent->currentState.number, CHAN_WEAPON, hWeaponSnd );
++	if ( cent->dwMountedFlashStart < 0 || cent->dwMountedFlashStart > cg.time ) {
++		cent->dwMountedFlashStart = cg.time;
++	}
++	age = cg.time - cent->dwMountedFlashStart;
++	if ( shape ) {
++		CG_DWDrawMuzzle( flash, cgs.media.dwMuzzleBurstModel, cgs.media.dwMuzzleHeavyShader,
++			style, CG_DWMuzzlePulse( age, 10, style->flashDuration ), 0.0f );
++	} else {
++		trap_R_AddRefEntityToScene( flash );
++	}
++	if ( light ) {
++		CG_DWAddMuzzleLight( flash->origin, style, color,
++			CG_DWMuzzlePulse( age, 10, style->lightDuration ), CG_EFFECTLIGHT_MUZZLE );
++	}
++	return qtrue;
++}
+ 
+-	VectorCopy( cent->currentState.origin, point );
+-	AngleVectors( cent->currentState.angles, forward, NULL, NULL );
+-	VectorMA( point, 40, forward, point );
+-	CG_AddEffectLightToScene( point, 200 + ( rand() & 31 ), 1.0, 0.6, 0.23, 0, CG_EFFECTLIGHT_MUZZLE );
++void CG_DWAircraftMuzzle( centity_t *cent, refEntity_t *flash, int barrel ) {
++	const dwMuzzleStyleInfo_t *style = &dwMuzzleStyles[DWM_HEAVY];
++	const vec3_t color = { 1.0f, 0.6f, 0.23f };
++	// The aircraft has a replicated firing state, with no individual shot times.
++	int age = ( (unsigned int)cg.time + cent->currentState.number * 73u + barrel * 38u ) % 106u;
++	float pulse = CG_DWMuzzlePulse( age, 10, style->flashDuration );
+ 
+-	memset( &flash, 0, sizeof( flash ) );
+-	flash.renderfx = RF_LIGHTING_ORIGIN;
+-	flash.hModel = cgs.media.mg42muzzleflash;
++	if ( cg_dwMuzzleFlash.integer == 1 && cgs.media.dwMuzzleHeavyShader && cgs.media.dwMuzzleBurstModel ) {
++		CG_DWDrawMuzzle( flash, cgs.media.dwMuzzleBurstModel, cgs.media.dwMuzzleHeavyShader,
++			style, pulse, 0.0f );
++	} else {
++		trap_R_AddRefEntityToScene( flash );
++	}
++	if ( cg_dwMuzzleLight.integer == 1 ) {
++		CG_DWAddMuzzleLight( flash->origin, style, color, pulse, CG_EFFECTLIGHT_MUZZLE );
++	} else {
++		CG_AddEffectLightToScene( flash->origin, 200 + ( rand() & 31 ), 1.0, 0.6, 0.23, 0, CG_EFFECTLIGHT_MUZZLE );
++	}
++}
++
++void CG_DWRenderMuzzleEvent( localEntity_t *effect ) {
++	const dwMuzzleStyleInfo_t *style = &dwMuzzleStyles[effect->dwMuzzleStyle];
++	int age = cg.time - effect->startTime;
++
++	if ( cg_dwMuzzleFlash.integer == 1 && effect->refEntity.customShader ) {
++		refEntity_t flash = effect->refEntity;
++		CG_DWDrawMuzzle( &flash, flash.hModel, flash.customShader, style,
++			CG_DWMuzzlePulse( age, 10, style->flashDuration ), 0.0f );
++	}
++	if ( cg_dwMuzzleLight.integer == 1 && effect->light > 0.0f ) {
++		CG_DWAddMuzzleLight( effect->refEntity.origin, style, effect->lightColor,
++			CG_DWMuzzlePulse( age, 10, style->lightDuration ), CG_EFFECTLIGHT_MUZZLE );
++	}
++}
++
++static void CG_DWMuzzleEvent( const vec3_t point, const vec3_t angles,
++							dwMuzzleStyle_t style, const vec3_t color ) {
++	refEntity_t flash = { 0 };
++	qhandle_t shader = style == DWM_LAUNCHER ? cgs.media.dwMuzzleLauncherShader : cgs.media.dwMuzzleHeavyShader;
++	qboolean shape = cg_dwMuzzleFlash.integer == 1 && shader && cgs.media.dwMuzzleBurstModel;
++	qboolean light = cg_dwMuzzleLight.integer == 1;
+ 
++	if ( !light ) {
++		CG_AddEffectLightToScene( point, 200 + ( rand() & 31 ), color[0], color[1], color[2], 0, CG_EFFECTLIGHT_MUZZLE );
++	}
++	flash.renderfx = RF_LIGHTING_ORIGIN;
+ 	VectorCopy( point, flash.origin );
+-	AnglesToAxis( cg.refdefViewAngles, flash.axis );
++	if ( !shape ) {
++		flash.hModel = cgs.media.mg42muzzleflash;
++		AnglesToAxis( cg.refdefViewAngles, flash.axis );
++		trap_R_AddRefEntityToScene( &flash );
++	}
++	if ( shape || light ) {
++		localEntity_t *effect = CG_AllocLocalEntity();
++		effect->leType = LE_DW_MUZZLE;
++		effect->dwMuzzleStyle = style;
++		effect->startTime = cg.time;
++		effect->endTime = cg.time + MAX( dwMuzzleStyles[style].flashDuration, dwMuzzleStyles[style].lightDuration );
++		effect->refEntity = flash;
++		effect->refEntity.hModel = cgs.media.dwMuzzleBurstModel;
++		effect->refEntity.customShader = shape ? shader : 0;
++		AnglesToAxis( angles, effect->refEntity.axis );
++		effect->light = light ? dwMuzzleStyles[style].lightRadius : 0.0f;
++		VectorCopy( color, effect->lightColor );
++	}
++}
++
+ 
+-	trap_R_AddRefEntityToScene( &flash );
++void CG_MG42EFX( centity_t *cent ) {
++	vec3_t forward, point;
++	const vec3_t color = { 1.0f, 0.6f, 0.23f };
++
++	AngleVectors( cent->currentState.angles, forward, NULL, NULL );
++	VectorMA( cent->currentState.origin, 40, forward, point );
++	CG_DWMuzzleEvent( point, cent->currentState.angles, DWM_HEAVY, color );
+ }
+ 
+ void CG_FLAKEFX( centity_t *cent, int whichgun ) {
+ 	entityState_t *ent;
+ 	vec3_t forward, right, up;
+ 	vec3_t point;
+-	refEntity_t flash;
++	const vec3_t color = { 1.0f, 0.6f, 0.23f };
+ 
+ 	ent = &cent->currentState;
+ 
+@@ -5157,16 +5378,7 @@ void CG_FLAKEFX( centity_t *cent, int whichgun ) {
+ 		VectorMA( point, -22, right, point );
+ 	}
+ 
+-	CG_AddEffectLightToScene( point, 200 + ( rand() & 31 ), 1.0, 0.6, 0.23, 0, CG_EFFECTLIGHT_MUZZLE );
+-
+-	memset( &flash, 0, sizeof( flash ) );
+-	flash.renderfx = RF_LIGHTING_ORIGIN;
+-	flash.hModel = cgs.media.mg42muzzleflash;
+-
+-	VectorCopy( point, flash.origin );
+-	AnglesToAxis( cg.refdefViewAngles, flash.axis );
+-
+-	trap_R_AddRefEntityToScene( &flash );
++	CG_DWMuzzleEvent( point, ent->apos.trBase, DWM_LAUNCHER, color );
+ 
+ 	trap_S_StartSound( NULL, ent->number, CHAN_WEAPON, hflakWeaponSnd );
+ }
+@@ -5180,24 +5392,14 @@ CG_MortarEFX
+ ==============
+ */
+ void CG_MortarEFX( centity_t *cent ) {
+-	refEntity_t flash;
++	const vec3_t color = { 1.0f, 1.0f, 1.0f };
++	const vec3_t upward = { -75.0f, 0.0f, 0.0f };
+ 
+ 	if ( cent->currentState.density & 1 ) {
+-		// smoke
+ 		CG_ParticleImpactSmokePuff( cgs.media.smokePuffShader, cent->currentState.origin );
+ 	}
+-
+ 	if ( cent->currentState.density & 2 ) {
+-		// light
+-		CG_AddEffectLightToScene( cent->currentState.origin, 200 + ( rand() & 31 ), 1.0, 1.0, 1.0, 0, CG_EFFECTLIGHT_MUZZLE );
+-
+-		// muzzle flash
+-		memset( &flash, 0, sizeof( flash ) );
+-		flash.renderfx = RF_LIGHTING_ORIGIN;
+-		flash.hModel = cgs.media.mg42muzzleflash;
+-		VectorCopy( cent->currentState.origin, flash.origin );
+-		AnglesToAxis( cg.refdefViewAngles, flash.axis );
+-		trap_R_AddRefEntityToScene( &flash );
++		CG_DWMuzzleEvent( cent->currentState.origin, upward, DWM_LAUNCHER, color );
+ 	}
+ }
+ 
