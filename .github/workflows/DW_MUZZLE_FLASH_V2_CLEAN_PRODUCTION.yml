@@ -1,0 +1,114 @@
+name: DarkWolf Rend2 Muzzle Flash V2 Clean Production Win64
+
+on:
+  push:
+    branches: [release/dw-muzzle-flash-v2-clean-20261216]
+    paths:
+      - '.github/workflows/DW_MUZZLE_FLASH_V2_CLEAN_PRODUCTION.yml'
+      - 'integration/muzzle-flash-v2-production/**'
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify the accepted test and Clean Production baseline
+        run: |
+          while read -r run sha; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" |
+              jq -e --arg sha "$sha" '.status=="completed" and .conclusion=="success" and .head_sha==$sha'
+          done <<'RUNS'
+          49532760626 7db1a9a74236990216091023a36b7c7ae0d9c622
+          49720478037 0d5e8353b1d7a1a120eb48c7751d578a1c23eca8
+          RUNS
+          mkdir incoming previous
+          gh release download darkwolf-norway-valley-fog-v2-clean-production-20261215 \
+            -R "$GITHUB_REPOSITORY" -p '*Clean_Production_Win64.zip' -p '*Exact_Source.tar.gz' -D incoming
+          gh release download dw-muzzle-flash-v1-shape-test-20261215 -R "$GITHUB_REPOSITORY" \
+            -p '*Exact_Source.tar.gz' -O incoming/previous-source.tar.gz
+          gh release download dw-muzzle-flash-v2-test-20261216 \
+            -R "$GITHUB_REPOSITORY" -p '*Test_Win64.zip' -p '*Exact_Source.tar.gz' -D incoming
+          mv incoming/*Norway_Valley_Fog_V2_Clean_Production_Win64.zip incoming/base.zip
+          mv incoming/*Norway_Valley_Fog_V2_Exact_Source.tar.gz incoming/production-source.tar.gz
+          mv incoming/*Muzzle_Flash_V2_Test_Win64.zip incoming/accepted.zip
+          mv incoming/*Muzzle_Flash_V2_Exact_Source.tar.gz incoming/accepted-source.tar.gz
+          cat <<'SUMS' | sha256sum -c
+          27a7ffd617ca1a823cbea33ce0dc4082361f0eae094295912328e253702698ec  incoming/base.zip
+          3aabd5e9ee73a85633871ac2975e5d26795d9ab5db7dae6ec92b59c42f17f6b7  incoming/production-source.tar.gz
+          4ca0c0fedd78e8a4663045e1170526d875d780957c40df79e8486da26813a105  incoming/previous-source.tar.gz
+          c1859ae62a3dcc175e611654578bb86eea23ec356d86f8eb6e8ac6be9456bd15  incoming/accepted.zip
+          f1c448c7f7a5d82b5acd5a8079cc3b5e8d3ced5231e666f6ce04f22922fd5f48  incoming/accepted-source.tar.gz
+          b5b7382cc5ad14fec1be902c74ea2404e861047cdc6e830dc431e8a5efe80de4  integration/muzzle-flash-v2/cgame.patch
+          SUMS
+          tar -xOzf incoming/production-source.tar.gz --wildcards '*/SOURCE_SHA256SUMS.txt' > incoming/production-index.txt
+          tar xzf incoming/previous-source.tar.gz -C previous --strip-components=1
+          (cd previous && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+          git -C previous init -q
+          git -C previous apply --whitespace=error-all "$PWD/integration/muzzle-flash-v2/cgame.patch"
+      - name: Check source and package the accepted runtime
+        run: |
+          python3 -B integration/muzzle-flash-v2/check.py previous
+          python3 -B integration/muzzle-flash-v2-production/package.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Muzzle_Flash_V2_Clean_Production
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+
+  publish:
+    needs: package
+    if: github.repository == 'jaha2002-stack/iortcw-rend2-build' && github.ref == 'refs/heads/release/dw-muzzle-flash-v2-clean-20261216'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: darkwolf-muzzle-flash-v2-clean-production-20261216
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: DarkWolf_Rend2_Muzzle_Flash_V2_Clean_Production
+          path: dist
+      - name: Publish verified production archives
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          jq -e --arg tag "$TAG" --arg sha "$GITHUB_SHA" --argjson run "$GITHUB_RUN_ID" \
+            '.production_tag==$tag and .promotion_commit==$sha and .promotion_run==$run and
+             .tested_build_run==49720478037 and .runtime_binaries_byte_identical_to_accepted_test and
+             (.runtime_recompiled|not)' dist/PRODUCTION_MANIFEST.json
+          releases_api="repos/$GITHUB_REPOSITORY/releases"
+          id="$(gh api --paginate "$releases_api?per_page=100" | jq -r --arg tag "$TAG" '.[]|select(.tag_name==$tag)|.id')"
+          if [ -z "$id" ]; then
+            id="$(gh api --method POST "$releases_api" -f tag_name="$TAG" \
+              -f target_commitish="$GITHUB_SHA" -F draft=true -F prerelease=false \
+              -f name='DarkWolf Rend2 — Muzzle Flash V2 Clean Production Win64' \
+              -F body=@dist/PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md --jq .id)"
+          fi
+          test -n "$id"
+          api="$releases_api/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha'
+          for file in dist/*; do
+            name="$(basename "$file")"
+            sum="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            if ! gh api "$api" | jq -e --arg name "$name" 'any(.assets[]; .name==$name)' >/dev/null; then
+              gh api --method POST "https://uploads.github.com/$api/assets?name=$name" \
+                -H 'Content-Type: application/octet-stream' --input "$file" --jq .name
+            fi
+            gh api "$api" | jq -e --arg name "$name" --arg digest "$sum" \
+              'any(.assets[]; .name==$name and .digest==$digest and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=false -f make_latest=false --jq .html_url
+          gh api "$api" | jq -e '(.draft|not) and (.prerelease|not) and (.assets|length)==5'
