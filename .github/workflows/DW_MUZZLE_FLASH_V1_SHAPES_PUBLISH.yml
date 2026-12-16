@@ -1,0 +1,56 @@
+name: Publish the verified Muzzle Flash V1 test
+
+on:
+  push:
+    branches: [test/dw-muzzle-flash-v1-20261215]
+    paths: ['.github/workflows/DW_MUZZLE_FLASH_V1_SHAPES_PUBLISH.yml']
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'jaha2002-stack/iortcw-rend2-build'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUILD_RUN: '49541274717'
+      BUILD_SHA: '5cea78fd3142a1b285e8247c2c57d5e614984e43'
+      TAG: dw-muzzle-flash-v1-shape-test-20261215
+    steps:
+      - name: Check the pinned Win64 build job
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" |
+            jq -e --arg sha "$BUILD_SHA" '.head_sha == $sha'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN/jobs" |
+            jq -e 'any(.jobs[]; .name=="build" and .conclusion=="success")'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: DarkWolf_Rend2_Muzzle_Flash_V1_Test_Win64
+          path: dist
+          run-id: ${{ env.BUILD_RUN }}
+          github-token: ${{ github.token }}
+      - name: Verify assets and publish the new prerelease tag
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          jq -e --arg sha "$BUILD_SHA" --argjson run "$BUILD_RUN" \
+            '.test_commit==$sha and .test_run==$run and .base_run==49532760626' dist/TEST_MANIFEST.json
+          releases_api="repos/$GITHUB_REPOSITORY/releases"
+          id="$(gh api --paginate "$releases_api?per_page=100" | jq -r --arg tag "$TAG" '.[]|select(.tag_name==$tag)|.id')"
+          test -n "$id"
+          api="$releases_api/$id"
+          gh api "$api" | jq -e --arg sha "$BUILD_SHA" '.draft and .target_commitish==$sha'
+          for file in dist/*; do
+            name="$(basename "$file")"
+            sum="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            if ! gh api "$api" | jq -e --arg name "$name" 'any(.assets[]; .name==$name)' >/dev/null; then
+              gh api --method POST "https://uploads.github.com/$api/assets?name=$name" \
+                -H 'Content-Type: application/octet-stream' --input "$file" --jq .name
+            fi
+            gh api "$api" | jq -e --arg name "$name" --arg digest "$sum" \
+              'any(.assets[]; .name==$name and .digest==$digest and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
+          gh api "$api" | jq -e '(.draft|not) and .prerelease and (.assets|length)==5'
