@@ -1,0 +1,128 @@
+name: DarkWolf Rend2 Forest Shadow Trace V1 Test Win64
+
+on:
+  push:
+    branches: [test/dw-forest-shadow-trace-20261216]
+    paths: ['.github/workflows/DW_FOREST_SHADOW_TRACE_WIN64.yml', 'integration/forest-shadow-trace/**']
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify source and runtime from Clean Production 49753711727
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49753711727" | jq -e '
+            .status == "completed" and .conclusion == "success" and
+            .head_sha == "e026d29271ccd94cd56fc80d7ab9d80812f41eac"'
+          mkdir incoming source
+          gh release download darkwolf-muzzle-flash-v2-clean-production-20261216 \
+            -R "$GITHUB_REPOSITORY" -p '*Clean_Production_Win64.zip' -p '*Exact_Source.tar.gz' -D incoming
+          mv incoming/*Clean_Production_Win64.zip incoming/base.zip
+          mv incoming/*Exact_Source.tar.gz incoming/source.tar.gz
+          cat <<'SUMS' | sha256sum -c
+          37aa830f47cb2a937726e152ea7911eec4f58174957f077e67cd81a8d9f2ce9b  incoming/base.zip
+          f1c448c7f7a5d82b5acd5a8079cc3b5e8d3ced5231e666f6ce04f22922fd5f48  incoming/source.tar.gz
+          SUMS
+          tar xzf incoming/source.tar.gz -C source --strip-components=1
+          (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+          git -C source init -q
+          git -C source apply --whitespace=error-all "$PWD/integration/forest-shadow-trace/renderer.patch"
+      - name: Install MinGW and Mesa test tools
+        run: |
+          opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20
+                -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${opts[@]}" update
+          sudo apt-get "${opts[@]}" install -y --no-install-recommends build-essential \
+            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 \
+            python3-opengl python3-numpy libegl1 libegl-mesa0 libgl1-mesa-dri glslang-tools
+      - name: Check preserved sun shadow receiver and scheduling paths
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          EGL_PLATFORM: surfaceless
+          PYOPENGL_PLATFORM: egl
+          MESA_SHADER_CACHE_DISABLE: 'true'
+        run: |
+          /usr/bin/python3 -B integration/sun-shadow-receiver-aa/test-receivers.py source
+          /usr/bin/python3 -B integration/sun-shadow-edge-aa/test-shadow-mask.py source
+          python3 -B integration/forcesun-transition/check.py source
+      - name: Compile the Win64 renderer
+        run: |
+          mkdir -p logs
+          make -C source/SP -j4 release VERSION=1.51d-SP_DarkWolf-Lamp-Control-V12-Exact-Visible \
+            PLATFORM=mingw32 ARCH=x86_64 BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 \
+            BUILD_GAME_QVM=0 BUILD_BASEGAME=1 BUILD_RENDERER_REND2=1 USE_RENDERER_DLOPEN=1 \
+            CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix \
+            WINDRES=x86_64-w64-mingw32-windres > logs/win64.log 2>&1 \
+            || { tail -150 logs/win64.log; exit 1; }
+          x86_64-w64-mingw32-strip --strip-debug \
+            source/SP/build/release-mingw32-x86_64/renderer_sp_rend2_x64.dll
+      - name: Package the Win64 test and Exact Source
+        run: |
+          python3 -B integration/forest-shadow-trace/package.py
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DarkWolf_Rend2_Forest_Shadow_Trace_V1_Test_Win64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: Forest_Shadow_Trace_V1_Build_Log
+          path: logs/win64.log
+          if-no-files-found: ignore
+
+  publish:
+    needs: build
+    if: github.repository == 'jaha2002-stack/iortcw-rend2-build' && github.ref == 'refs/heads/test/dw-forest-shadow-trace-20261216'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: dw-forest-shadow-trace-test-20261216
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: DarkWolf_Rend2_Forest_Shadow_Trace_V1_Test_Win64
+          path: dist
+      - name: Publish the checked Win64 prerelease
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          jq -e --arg sha "$GITHUB_SHA" --argjson run "$GITHUB_RUN_ID" \
+            '.test_commit==$sha and .test_run==$run and .base_run==49753711727' dist/TEST_MANIFEST.json
+          releasesApi="repos/$GITHUB_REPOSITORY/releases"
+          id="$(gh api --paginate "$releasesApi?per_page=100" | jq -r --arg tag "$TAG" '.[]|select(.tag_name==$tag)|.id')"
+          if [ -z "$id" ]; then
+            id="$(gh api --method POST "$releasesApi" -f tag_name="$TAG" \
+              -f target_commitish="$GITHUB_SHA" -F draft=true -F prerelease=true \
+              -f name='DarkWolf Rend2 — Forest Shadow Trace V1 Test Win64' \
+              -F body=@dist/README_RU.md --jq .id)"
+          fi
+          test -n "$id"
+          api="repos/$GITHUB_REPOSITORY/releases/$id"
+          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha'
+          for file in dist/*; do
+            name="$(basename "$file")"
+            sum="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            if ! gh api "$api" | jq -e --arg name "$name" 'any(.assets[]; .name==$name)' >/dev/null; then
+              gh api --method POST "https://uploads.github.com/$api/assets?name=$name" \
+                -H 'Content-Type: application/octet-stream' --input "$file" --jq .name
+            fi
+            gh api "$api" | jq -e --arg name "$name" --arg digest "$sum" '
+              any(.assets[]; .name==$name and .digest==$digest and .state=="uploaded")'
+          done
+          gh api --method PATCH "$api" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
