@@ -1,0 +1,254 @@
+diff --git a/SP/code/rend2/tr_forest_shadow_trace.inc b/SP/code/rend2/tr_forest_shadow_trace.inc
+index e75bb5c..e321ad7 100644
+--- a/SP/code/rend2/tr_forest_shadow_trace.inc
++++ b/SP/code/rend2/tr_forest_shadow_trace.inc
+@@ -285,14 +285,14 @@ static void RB_ForestShadowCapture(FBO_t *sceneFbo, qboolean haveMask)
+ 		forestTrace.colorFrame = view->frameCount;
+ 		++forestTrace.samples;
+ 		forestTrace.lastSample = now;
+-		RB_ForestShadowLog("G frame=%d source=%d sun=%.6f,%.6f,%.6f stamp=%d,%d,%d,%d cascade_far=%.2f filter=%d edge=%d receiver=%d layers=%d msaa=%d vol=%d ssgi=%d spec=%d pbr=%d rays=%d blur=%d transition=%d grid=%d read_ms=%d\n",
++		RB_ForestShadowLog("G frame=%d source=%d sun=%.6f,%.6f,%.6f stamp=%d,%d,%d,%d cascade_far=%.2f filter=%d edge=%d receiver=%d layers=%d msaa=%d vol=%d ssgi=%d spec=%d pbr=%d rays=%d blur=%d transition=%d grid=%d footprint=%d read_ms=%d\n",
+ 			view->frameCount, tr.sunCsmSource, (*sun)[0], (*sun)[1], (*sun)[2],
+ 			stamp[0], stamp[1], stamp[2], stamp[3], r_shadowCascadeZFar->value,
+ 			r_shadowFilter->integer, r_dwSunShadowEdgeAA->integer, r_dwSunShadowReceiverAA->integer,
+ 			backEnd.sunShadowReceiverLayers, r_ext_framebuffer_multisample->integer, r_volumetricSunMode->integer,
+ 			r_ssgi->integer, r_specularMapping->integer, r_pbr->integer, r_drawSunRays->integer,
+ 			r_shadowBlur->integer, RB_ForestShadowTransitionEnabled(),
+-			R_ForestShadowStableGridEnabled(), ri.Milliseconds() - gpuStart);
++			R_ForestShadowStableGridEnabled(), R_ForestShadowFootprintActive(), ri.Milliseconds() - gpuStart);
+ 		FBO_Bind(restore);
+ 	}
+ 	if (now - forestTrace.lastWrite >= 2000) {
+diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+index 7c6e349..a8bbe2a 100644
+--- a/SP/code/rend2/tr_init.c
++++ b/SP/code/rend2/tr_init.c
+@@ -490,6 +490,7 @@ cvar_t  *r_dwSunShadowEdgeAA;
+ cvar_t  *r_dwSunShadowReceiverAA;
+ cvar_t  *r_dwForestShadowTransition;
+ cvar_t  *r_dwForestShadowStableGrid;
++cvar_t  *r_dwForestShadowFixedFootprint;
+ cvar_t  *r_shadowBlur;
+ cvar_t  *r_shadowMapSize;
+ cvar_t  *r_shadowCascadeZNear;
+@@ -2288,6 +2289,8 @@ void R_Register( void ) {
+ 	ri.Cvar_CheckRange(r_dwForestShadowTransition, 0, 1, qtrue);
+ 	r_dwForestShadowStableGrid = ri.Cvar_Get("r_dwForestShadowStableGrid", "0", CVAR_TEMP);
+ 	ri.Cvar_CheckRange(r_dwForestShadowStableGrid, 0, 1, qtrue);
++	r_dwForestShadowFixedFootprint = ri.Cvar_Get("r_dwForestShadowFixedFootprint", "0", CVAR_TEMP);
++	ri.Cvar_CheckRange(r_dwForestShadowFixedFootprint, 0, 1, qtrue);
+ 	r_shadowBlur = ri.Cvar_Get("r_shadowBlur", "0", CVAR_ARCHIVE | CVAR_LATCH);
+ 	r_shadowMapSize = ri.Cvar_Get("r_shadowMapSize", "1024", CVAR_ARCHIVE | CVAR_LATCH);
+ 	r_shadowCascadeZNear = ri.Cvar_Get( "r_shadowCascadeZNear", "8", CVAR_ARCHIVE | CVAR_LATCH );
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index 5c71952..8d4a11d 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -2770,6 +2770,7 @@ extern  cvar_t  *r_dwSunShadowEdgeAA;
+ extern  cvar_t  *r_dwSunShadowReceiverAA;
+ extern  cvar_t  *r_dwForestShadowTransition;
+ extern  cvar_t  *r_dwForestShadowStableGrid;
++extern  cvar_t  *r_dwForestShadowFixedFootprint;
+ extern  cvar_t  *r_shadowBlur;
+ extern  cvar_t  *r_shadowMapSize;
+ extern  cvar_t  *r_shadowCascadeZNear;
+@@ -2845,6 +2846,8 @@ void R_RenderFireVolumetricSyntheticShadows(const refdef_t *fd); // DARKWOLF_FIR
+ void R_RenderPshadowMaps(const refdef_t *fd);
+ void R_RenderSunShadowMaps(const refdef_t *fd, int level);
+ qboolean R_ForestShadowStableGridEnabled(void);
++qboolean R_UpdateForestShadowFootprint(const refdef_t *fd);
++qboolean R_ForestShadowFootprintActive(void);
+ void R_DWForestShadowTrace_f(void);
+ void R_DWForestShadowTraceStop(void);
+ void R_RenderCubemapSide( int cubemapIndex, int cubemapSide, qboolean subscene );
+diff --git a/SP/code/rend2/tr_main.c b/SP/code/rend2/tr_main.c
+index d24cbe4..0ad4fb7 100644
+--- a/SP/code/rend2/tr_main.c
++++ b/SP/code/rend2/tr_main.c
+@@ -4929,8 +4929,42 @@ qboolean R_ForestShadowStableGridEnabled(void)
+ 		!Q_stricmp(tr.world->baseName, "forest");
+ }
+ 
++static struct {
++	const world_t *world;
++	refdef_t view;
++	int lastTime;
++} s_forestShadowFootprint;
++
++qboolean R_ForestShadowFootprintActive(void)
++{
++	return s_forestShadowFootprint.world && s_forestShadowFootprint.world == tr.world;
++}
++
++qboolean R_UpdateForestShadowFootprint(const refdef_t *fd)
++{
++	qboolean changed;
++
++	if (!r_dwForestShadowFixedFootprint->integer || !R_ForestShadowStableGridEnabled()) {
++		changed = (s_forestShadowFootprint.world != NULL);
++		s_forestShadowFootprint.world = NULL;
++		return changed;
++	}
++	changed = !R_ForestShadowFootprintActive() || fd->time < s_forestShadowFootprint.lastTime ||
++		fd->fov_x != s_forestShadowFootprint.view.fov_x || fd->fov_y != s_forestShadowFootprint.view.fov_y;
++	if (changed) {
++		s_forestShadowFootprint.world = tr.world;
++		s_forestShadowFootprint.view = *fd;
++	}
++	s_forestShadowFootprint.lastTime = fd->time;
++	return changed;
++}
++
+ void R_RenderSunShadowMaps(const refdef_t *fd, int level)
+ {
++	// Retain the middle cascade projections for the marked test area.
++	// The game time, near map and per-cascade caster updates remain live.
++	const refdef_t *coverage = (level == 1 || level == 2) && R_ForestShadowFootprintActive()
++		? &s_forestShadowFootprint.view : fd;
+ 	viewParms_t		shadowParms;
+ 	vec4_t lightDir, lightCol;
+ 	vec3_t lightViewAxis[3];
+@@ -5131,7 +5165,7 @@ void R_RenderSunShadowMaps(const refdef_t *fd, int level)
+ 	}
+ 			
+ 	if (level != 3)
+-		VectorCopy(fd->vieworg, lightOrigin);
++		VectorCopy(coverage->vieworg, lightOrigin);
+ 	else
+ 		VectorCopy(tr.world->lightGridOrigin, lightOrigin);
+ 
+@@ -5147,12 +5181,12 @@ void R_RenderSunShadowMaps(const refdef_t *fd, int level)
+ 	{
+ 		// Level 0 tries to use a diamond texture orientation relative to camera view
+ 		// Use halfway between camera view forward and left for light view up
+-		VectorAdd(fd->viewaxis[0], fd->viewaxis[1], lightViewAxis[2]);
++		VectorAdd(coverage->viewaxis[0], coverage->viewaxis[1], lightViewAxis[2]);
+ 	}
+ 	else
+ 	{
+ 		// Use camera view up as light view up
+-		VectorCopy(fd->viewaxis[2], lightViewAxis[2]);
++		VectorCopy(coverage->viewaxis[2], lightViewAxis[2]);
+ 	}
+ 
+ 	// Check if too close to parallel to light direction
+@@ -5167,12 +5201,12 @@ void R_RenderSunShadowMaps(const refdef_t *fd, int level)
+ 		{
+ 			// Level 0 tries to use a diamond texture orientation relative to camera view
+ 			// Use halfway between camera view forward and up for light view up
+-			VectorAdd(fd->viewaxis[0], fd->viewaxis[2], lightViewAxis[2]);
++			VectorAdd(coverage->viewaxis[0], coverage->viewaxis[2], lightViewAxis[2]);
+ 		}
+ 		else
+ 		{
+ 			// Use camera view left as light view up
+-			VectorCopy(fd->viewaxis[1], lightViewAxis[2]);
++			VectorCopy(coverage->viewaxis[1], lightViewAxis[2]);
+ 		}
+ 	}
+ 
+@@ -5198,52 +5232,52 @@ void R_RenderSunShadowMaps(const refdef_t *fd, int level)
+ 		if (level != 3)
+ 		{
+ 			// add view near plane
+-			lx = splitZNear * tan(fd->fov_x * M_PI / 360.0f);
+-			ly = splitZNear * tan(fd->fov_y * M_PI / 360.0f);
+-			VectorMA(fd->vieworg, splitZNear, fd->viewaxis[0], base);
++			lx = splitZNear * tan(coverage->fov_x * M_PI / 360.0f);
++			ly = splitZNear * tan(coverage->fov_y * M_PI / 360.0f);
++			VectorMA(coverage->vieworg, splitZNear, coverage->viewaxis[0], base);
+ 
+-			VectorMA(base,   lx, fd->viewaxis[1], point);
+-			VectorMA(point,  ly, fd->viewaxis[2], point);
++			VectorMA(base,   lx, coverage->viewaxis[1], point);
++			VectorMA(point,  ly, coverage->viewaxis[2], point);
+ 			Mat4Transform(lightViewMatrix, point, lightViewPoint);
+ 			AddPointToBounds(lightViewPoint, lightviewBounds[0], lightviewBounds[1]);
+ 
+-			VectorMA(base,  -lx, fd->viewaxis[1], point);
+-			VectorMA(point,  ly, fd->viewaxis[2], point);
++			VectorMA(base,  -lx, coverage->viewaxis[1], point);
++			VectorMA(point,  ly, coverage->viewaxis[2], point);
+ 			Mat4Transform(lightViewMatrix, point, lightViewPoint);
+ 			AddPointToBounds(lightViewPoint, lightviewBounds[0], lightviewBounds[1]);
+ 
+-			VectorMA(base,   lx, fd->viewaxis[1], point);
+-			VectorMA(point, -ly, fd->viewaxis[2], point);
++			VectorMA(base,   lx, coverage->viewaxis[1], point);
++			VectorMA(point, -ly, coverage->viewaxis[2], point);
+ 			Mat4Transform(lightViewMatrix, point, lightViewPoint);
+ 			AddPointToBounds(lightViewPoint, lightviewBounds[0], lightviewBounds[1]);
+ 
+-			VectorMA(base,  -lx, fd->viewaxis[1], point);
+-			VectorMA(point, -ly, fd->viewaxis[2], point);
++			VectorMA(base,  -lx, coverage->viewaxis[1], point);
++			VectorMA(point, -ly, coverage->viewaxis[2], point);
+ 			Mat4Transform(lightViewMatrix, point, lightViewPoint);
+ 			AddPointToBounds(lightViewPoint, lightviewBounds[0], lightviewBounds[1]);
+ 			
+ 			// add view far plane
+-			lx = splitZFar * tan(fd->fov_x * M_PI / 360.0f);
+-			ly = splitZFar * tan(fd->fov_y * M_PI / 360.0f);
+-			VectorMA(fd->vieworg, splitZFar, fd->viewaxis[0], base);
++			lx = splitZFar * tan(coverage->fov_x * M_PI / 360.0f);
++			ly = splitZFar * tan(coverage->fov_y * M_PI / 360.0f);
++			VectorMA(coverage->vieworg, splitZFar, coverage->viewaxis[0], base);
+ 
+-			VectorMA(base,   lx, fd->viewaxis[1], point);
+-			VectorMA(point,  ly, fd->viewaxis[2], point);
++			VectorMA(base,   lx, coverage->viewaxis[1], point);
++			VectorMA(point,  ly, coverage->viewaxis[2], point);
+ 			Mat4Transform(lightViewMatrix, point, lightViewPoint);
+ 			AddPointToBounds(lightViewPoint, lightviewBounds[0], lightviewBounds[1]);
+ 
+-			VectorMA(base,  -lx, fd->viewaxis[1], point);
+-			VectorMA(point,  ly, fd->viewaxis[2], point);
++			VectorMA(base,  -lx, coverage->viewaxis[1], point);
++			VectorMA(point,  ly, coverage->viewaxis[2], point);
+ 			Mat4Transform(lightViewMatrix, point, lightViewPoint);
+ 			AddPointToBounds(lightViewPoint, lightviewBounds[0], lightviewBounds[1]);
+ 
+-			VectorMA(base,   lx, fd->viewaxis[1], point);
+-			VectorMA(point, -ly, fd->viewaxis[2], point);
++			VectorMA(base,   lx, coverage->viewaxis[1], point);
++			VectorMA(point, -ly, coverage->viewaxis[2], point);
+ 			Mat4Transform(lightViewMatrix, point, lightViewPoint);
+ 			AddPointToBounds(lightViewPoint, lightviewBounds[0], lightviewBounds[1]);
+ 
+-			VectorMA(base,  -lx, fd->viewaxis[1], point);
+-			VectorMA(point, -ly, fd->viewaxis[2], point);
++			VectorMA(base,  -lx, coverage->viewaxis[1], point);
++			VectorMA(point, -ly, coverage->viewaxis[2], point);
+ 			Mat4Transform(lightViewMatrix, point, lightViewPoint);
+ 			AddPointToBounds(lightViewPoint, lightviewBounds[0], lightviewBounds[1]);
+ 		}
+diff --git a/SP/code/rend2/tr_scene.c b/SP/code/rend2/tr_scene.c
+index e7a899b..0548fea 100644
+--- a/SP/code/rend2/tr_scene.c
++++ b/SP/code/rend2/tr_scene.c
+@@ -6814,7 +6814,7 @@ static sunCsmSource_t R_SunCsmSourceForView(void)
+ static viewParmFlags_t R_PrepareSunCascades(const refdef_t *fd)
+ {
+ 	sunCsmSource_t source;
+-	qboolean sourceChanged, cascades, sunChanged;
++	qboolean sourceChanged, cascades, sunChanged, footprintChanged;
+ 	int firstCascade, cascade;
+ 
+ 	tr.volumetricSunPerfCsmRenderedThisFrame = 0;
+@@ -6824,6 +6824,7 @@ static viewParmFlags_t R_PrepareSunCascades(const refdef_t *fd)
+ 		return VPF_NONE;
+ 
+ 	source = R_SunCsmSourceForView();
++	footprintChanged = R_UpdateForestShadowFootprint(fd);
+ 	sourceChanged = source != tr.sunCsmSource;
+ 	if (sourceChanged)
+ 	{
+@@ -6870,7 +6871,7 @@ static viewParmFlags_t R_PrepareSunCascades(const refdef_t *fd)
+ 		}
+ 		else
+ 		{
+-			if (R_ForceSunVisibleNeedsReprime(fd))
++			if (footprintChanged || R_ForceSunVisibleNeedsReprime(fd))
+ 				Com_Memset(tr.volumetricSunCsmValid, 0, sizeof(tr.volumetricSunCsmValid));
+ 			R_ForceSunVisibleRemember(fd);
+ 		}

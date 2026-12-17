@@ -10,13 +10,17 @@ renderer = source / 'SP/code/rend2'
 scene = (renderer / 'tr_scene.c').read_text()
 start = scene.index('static qboolean R_VolumetricSunMapSourceValid(')
 end = scene.index('\nvoid RE_RenderScene(', start)
+main = (renderer / 'tr_main.c').read_text()
+footprint_start = main.rindex('static struct {', 0, main.index('} s_forestShadowFootprint;'))
+footprint_end = main.index('void R_RenderSunShadowMaps(', footprint_start)
+
 
 shade = (renderer / 'tr_shade.c').read_text()
 forward = shade[shade.index('static void ForwardDlight( void )'):shade.index('static void ProjectPshadowVBOGLSL(')]
 environment = forward.index('\n\t\t{\n\t\t\tvec4_t enableTextures;')
 occlusion = forward.index('\n\t\tRB_BindDlightWorldOcclusion(sp, l);', environment)
 tests = (
-    ('cascades-test.c', '/* SUN_CASCADE_FUNCTIONS */', scene[start:end]),
+    ('cascades-test.c', '/* SUN_CASCADE_FUNCTIONS */', main[footprint_start:footprint_end] + scene[start:end]),
     ('dlight-state-test.c', '/* POINT_LIGHT_ENVIRONMENT_SETUP */', forward[environment:occlusion]),
 )
 

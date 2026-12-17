@@ -20,6 +20,8 @@ cvar_t *r_depthPrepass = &depthPrepass;
 
 static unsigned captures;
 static qboolean forestStableGrid;
+static cvar_t fixedFootprint;
+cvar_t *r_dwForestShadowFixedFootprint = &fixedFootprint;
 static float textureGeneration[4];
 
 void Mat4Zero(mat4_t out)
@@ -139,6 +141,22 @@ int main(void)
     forestStableGrid = qfalse;
     check_view(&fd, 27, 0, direct, 15);
 
-    puts("PASS sun-source transitions, cascade pairing, pause/resume, auxiliary views and grid rollback");
+    static world_t forestWorld;
+    tr.world = &forestWorld;
+    forestStableGrid = qtrue;
+    check_view(&fd, 28, 0, direct, 15);
+    check_view(&fd, 29, 0, direct, 1);
+    fixedFootprint.integer = 1;
+    fd.vieworg[0] = 10.0f;
+    check_view(&fd, 30, 0, direct, 15);
+    assert(R_ForestShadowFootprintActive());
+    fd.vieworg[0] = 42.0f;
+    check_view(&fd, 31, 0, direct, 1);
+    assert(s_forestShadowFootprint.view.vieworg[0] == 10.0f);
+    fixedFootprint.integer = 0;
+    check_view(&fd, 32, 0, direct, 15);
+    assert(!R_ForestShadowFootprintActive());
+
+    puts("PASS sun-source transitions, caster update cadence, grid and footprint rollback");
     return 0;
 }
