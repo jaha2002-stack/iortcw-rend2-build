@@ -19,6 +19,7 @@ cvar_t *r_shadowFilter = &shadowFilter;
 cvar_t *r_depthPrepass = &depthPrepass;
 
 static unsigned captures;
+static qboolean forestStableGrid;
 static float textureGeneration[4];
 
 void Mat4Zero(mat4_t out)
@@ -38,6 +39,11 @@ void R_RenderSunShadowMaps(const refdef_t *fd, int cascade)
     captures |= 1u << cascade;
     textureGeneration[cascade] = (float)tr.frameCount;
     tr.refdef.sunShadowMvp[cascade][0] = textureGeneration[cascade];
+}
+
+qboolean R_ForestShadowStableGridEnabled(void)
+{
+    return forestStableGrid;
 }
 
 /* SUN_CASCADE_FUNCTIONS */
@@ -123,6 +129,16 @@ int main(void)
     sunlightMode.integer = 1;
     check_view(&fd, 22, 0, VPF_USESUNCSM, 8);
 
-    puts("PASS sun-source transitions, cascade pairing, pause/resume, and auxiliary views");
+    cascadeFar.integer = 1024;
+    forceSun.integer = 1;
+    check_view(&fd, 23, 0, direct, 15);
+    check_view(&fd, 24, 0, direct, 7);
+    forestStableGrid = qtrue;
+    check_view(&fd, 25, 0, direct, 15);
+    check_view(&fd, 26, 0, direct, 3);
+    forestStableGrid = qfalse;
+    check_view(&fd, 27, 0, direct, 15);
+
+    puts("PASS sun-source transitions, cascade pairing, pause/resume, auxiliary views and grid rollback");
     return 0;
 }

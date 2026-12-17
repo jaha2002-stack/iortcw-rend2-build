@@ -1,0 +1,363 @@
+diff --git a/SP/code/rend2/tr_backend.c b/SP/code/rend2/tr_backend.c
+index 8326c3c..27687d1 100644
+--- a/SP/code/rend2/tr_backend.c
++++ b/SP/code/rend2/tr_backend.c
+@@ -10682,6 +10682,7 @@ const void *RB_PostProcess(const void *data)
+ 	dstBox[2] = backEnd.viewParms.viewportWidth;
+ 	dstBox[3] = backEnd.viewParms.viewportHeight;
+ 
++	RB_ForestShadowColorStage(srcFbo, "world");
+ 	RB_USLRDRootCauseBeginFrameSample(srcFbo, dstBox);
+ 	perf = DwPerfBegin(DW_PERF_GI, qtrue);
+ 
+@@ -10863,6 +10864,7 @@ const void *RB_PostProcess(const void *data)
+ 			DwPerfEnd(perf);
+ 		}
+ 		RB_VolumetricSunPerfTrace();
++		RB_ForestShadowColorStage(srcFbo, "after_volumetric_sun");
+ 		RB_USLRDRootCauseSampleStage(srcFbo, srcBox, s_uslrdRcHdrAfterSun);
+ 
+ 		// DARKWOLF_LOCAL_VOLUMETRIC_V0_1: independent local lamp / spotlight pass.
+@@ -10927,6 +10929,7 @@ const void *RB_PostProcess(const void *data)
+ 	RB_DWFinalPolish(srcFbo, srcBox); // DARKWOLF_CAS_A2C_LUT_V01
+ 	DwPerfEnd(perf);
+ 
++	RB_ForestShadowColorStage(srcFbo, "final");
+ 	RB_USLRDRootCauseEndPixelSample(srcFbo, srcBox, autoExposure);
+ 
+ 	if (srcFbo != dstFbo)
+diff --git a/SP/code/rend2/tr_forest_shadow_grid.inc b/SP/code/rend2/tr_forest_shadow_grid.inc
+new file mode 100644
+index 0000000..05e4358
+--- /dev/null
++++ b/SP/code/rend2/tr_forest_shadow_grid.inc
+@@ -0,0 +1,10 @@
++/* Fit one light-space axis with guard texels for the existing PCF kernel. */
++static void R_SnapForestShadowAxis(float *min, float *max, float origin, float quantum, int resolution)
++{
++	const double span = ceil(((double)*max - *min) / quantum) * quantum;
++	const double texel = span / (resolution - 8);
++	const double first = floor(((double)*min + origin) / texel) - 3.0;
++
++	*min = (float)(first * texel - origin);
++	*max = (float)((first + resolution) * texel - origin);
++}
+diff --git a/SP/code/rend2/tr_forest_shadow_trace.inc b/SP/code/rend2/tr_forest_shadow_trace.inc
+index d084a08..e75bb5c 100644
+--- a/SP/code/rend2/tr_forest_shadow_trace.inc
++++ b/SP/code/rend2/tr_forest_shadow_trace.inc
+@@ -1,16 +1,19 @@
+ /* Opt-in Forest diagnostics. Read existing buffers and log locally. */
+ #define FOREST_TRACE_LIMIT_MS 30000
+ #define FOREST_TRACE_GPU_INTERVAL 50
+-#define FOREST_TRACE_POINTS 2
++#define FOREST_TRACE_EDGE_INTERVAL 100
++#define FOREST_TRACE_POINTS 5
+ #define FOREST_TRACE_CAPACITY (2 * 1024 * 1024)
+ 
+ typedef struct {
+ 	vec3_t world;
++	int pixel[2];
++	qboolean visible;
+ } forestShadowPoint_t;
+ 
+ static struct {
+-	qboolean active, mark, event;
+-	int start, lastSample, lastWrite, lastFrame, count, samples, used;
++	qboolean active, mark, event, edge;
++	int start, lastSample, lastWrite, lastFrame, colorFrame, count, samples, used;
+ 	unsigned int bsp;
+ 	char path[MAX_QPATH];
+ 	char data[FOREST_TRACE_CAPACITY];
+@@ -79,18 +82,21 @@ void R_DWForestShadowTrace_f(void)
+ 		}
+ 		forestTrace.active = forestTrace.mark = qtrue;
+ 		forestTrace.event = qfalse;
+-		forestTrace.lastSample = forestTrace.start - FOREST_TRACE_GPU_INTERVAL;
++		forestTrace.edge = !Q_stricmp(ri.Cmd_Argv(2), "edge");
++		forestTrace.lastSample = forestTrace.start - FOREST_TRACE_EDGE_INTERVAL;
+ 		forestTrace.lastWrite = forestTrace.start;
+-		forestTrace.lastFrame = -1;
++		forestTrace.lastFrame = forestTrace.colorFrame = -1;
+ 		forestTrace.count = forestTrace.samples = forestTrace.used = 0;
+ 		forestTrace.bsp = tr.world->fixtureBspHash;
+-		RB_ForestShadowLog("DW_FOREST_SHADOW_V1 bsp=%08x start=%d interval_ms=%d gpu=%s\n",
+-			forestTrace.bsp, forestTrace.start, FOREST_TRACE_GPU_INTERVAL, glConfig.renderer_string);
++		RB_ForestShadowLog("DW_FOREST_SHADOW_V2 bsp=%08x start=%d interval_ms=%d edge=%d gpu=%s\n",
++			forestTrace.bsp, forestTrace.start,
++			forestTrace.edge ? FOREST_TRACE_EDGE_INTERVAL : FOREST_TRACE_GPU_INTERVAL,
++			forestTrace.edge, glConfig.renderer_string);
+ 		ri.FS_WriteFile(forestTrace.path, forestTrace.data, forestTrace.used);
+ 		ri.Printf(PRINT_ALL, "Forest shadow trace started. First anchor at crosshair. %s\n", forestTrace.path);
+ 		return;
+ 	}
+-	if (forestTrace.active && !Q_stricmp(cmd, "mark") && forestTrace.count < FOREST_TRACE_POINTS) {
++	if (forestTrace.active && !Q_stricmp(cmd, "mark") && !forestTrace.edge && forestTrace.count < 2) {
+ 		forestTrace.mark = qtrue;
+ 		return;
+ 	}
+@@ -98,7 +104,7 @@ void R_DWForestShadowTrace_f(void)
+ 		forestTrace.event = qtrue;
+ 		return;
+ 	}
+-	ri.Printf(PRINT_ALL, "Usage: dw_forest_shadow start | mark (2 total) | event | stop\n");
++	ri.Printf(PRINT_ALL, "Usage: dw_forest_shadow start [edge] | mark (normal mode) | event | stop\n");
+ }
+ 
+ static float RB_ForestShadowReadDepth(FBO_t *fbo, int x, int y)
+@@ -116,11 +122,11 @@ static float RB_ForestShadowEyeDepth(float depth)
+ 	return zFar / (ratio * (1.0f - depth) + depth);
+ }
+ 
+-static qboolean RB_ForestShadowAddAnchor(FBO_t *sceneFbo, int now)
++static qboolean RB_ForestShadowAddAnchor(FBO_t *sceneFbo, int now, int dx, int dy)
+ {
+ 	const viewParms_t *view = &backEnd.viewParms;
+-	int x = view->viewportX + view->viewportWidth / 2;
+-	int y = view->viewportY + view->viewportHeight / 2;
++	int x = view->viewportX + view->viewportWidth / 2 + dx;
++	int y = view->viewportY + view->viewportHeight / 2 + dy;
+ 	float depth, distance, halfX, halfY, ndcX, ndcY;
+ 	vec3_t *world;
+ 
+@@ -137,8 +143,8 @@ static qboolean RB_ForestShadowAddAnchor(FBO_t *sceneFbo, int now)
+ 	VectorMA(backEnd.refdef.vieworg, distance, backEnd.refdef.viewaxis[0], *world);
+ 	VectorMA(*world, -ndcX * halfX, backEnd.refdef.viewaxis[1], *world);
+ 	VectorMA(*world, ndcY * halfY, backEnd.refdef.viewaxis[2], *world);
+-	RB_ForestShadowLog("MARK t=%d anchor=%d world=%.4f,%.4f,%.4f depth=%.8f\n",
+-		now, forestTrace.count, (*world)[0], (*world)[1], (*world)[2], depth);
++	RB_ForestShadowLog("MARK t=%d anchor=%d world=%.4f,%.4f,%.4f depth=%.8f offset=%d,%d\n",
++		now, forestTrace.count, (*world)[0], (*world)[1], (*world)[2], depth, dx, dy);
+ 	ri.Printf(PRINT_ALL, "Forest shadow trace: anchor %d marked.\n", ++forestTrace.count);
+ 	return qtrue;
+ }
+@@ -146,13 +152,16 @@ static qboolean RB_ForestShadowAddAnchor(FBO_t *sceneFbo, int now)
+ static void RB_ForestShadowSampleAnchor(int anchor, FBO_t *sceneFbo, FBO_t *maskFbo,
+ 	int firstCascade, int now, qboolean gpu)
+ {
+-	const vec3_t *point = &forestTrace.anchors[anchor].world;
++	forestShadowPoint_t *probe = &forestTrace.anchors[anchor];
++	const vec3_t *point = &probe->world;
+ 	const viewParms_t *view = &backEnd.viewParms;
+ 	vec3_t delta;
+ 	vec4_t eye, clip, receiver, coords[4];
+ 	float ndcX, ndcY, offset;
+ 	int i, inside = 0, selected = -1;
+ 
++	if (gpu)
++		probe->visible = qfalse;
+ 	R_TransformModelToClip(*point, view->world.modelMatrix, view->projectionMatrix, eye, clip);
+ 	if (clip[3] <= 0.0f || fabsf(clip[0]) >= clip[3] || fabsf(clip[1]) >= clip[3] || fabsf(clip[2]) >= clip[3]) {
+ 		if (gpu)
+@@ -196,6 +205,9 @@ static void RB_ForestShadowSampleAnchor(int anchor, FBO_t *sceneFbo, FBO_t *mask
+ 		} else {
+ 			visible = qfalse;
+ 		}
++		probe->visible = visible;
++		probe->pixel[0] = x;
++		probe->pixel[1] = y;
+ 		RB_ForestShadowLog("M frame=%d t=%d a=%d pixel=%d,%d eye=%.3f surface=%.3f valid=%d raw_rgba=%d,%d,%d,%d bypass=%d\n",
+ 			view->frameCount, now, anchor, x, y, clip[3], distance, visible,
+ 			mask[0], mask[1], mask[2], mask[3], r_dwSunShadowEdgeAA->integer == 2);
+@@ -207,7 +219,7 @@ static void RB_ForestShadowSampleAnchor(int anchor, FBO_t *sceneFbo, FBO_t *mask
+ 			u = 0.5f + 0.5f * coords[i][0] / coords[i][3];
+ 			v = 0.5f + 0.5f * coords[i][1] / coords[i][3];
+ 			z = 0.5f + 0.5f * coords[i][2] / coords[i][3];
+-			if (visible && ((inside & (1 << i)) || firstCascade == 3)) {
++			if (visible && (!forestTrace.edge || anchor == 0) && ((inside & (1 << i)) || firstCascade == 3)) {
+ 				int sx = Com_Clamp(0, fbo->width - 1, floorf(u * fbo->width));
+ 				int sy = Com_Clamp(0, fbo->height - 1, floorf(v * fbo->height));
+ 				caster = RB_ForestShadowReadDepth(fbo, sx, sy);
+@@ -240,19 +252,29 @@ static void RB_ForestShadowCapture(FBO_t *sceneFbo, qboolean haveMask)
+ 		forestTrace.event = qfalse;
+ 		RB_ForestShadowLog("EVENT frame=%d t=%d game=%d\n", view->frameCount, now, backEnd.refdef.time);
+ 	}
+-	gpu = haveMask && sceneFbo && now - forestTrace.lastSample >= FOREST_TRACE_GPU_INTERVAL;
++	gpu = haveMask && sceneFbo && now - forestTrace.lastSample >=
++		(forestTrace.edge ? FOREST_TRACE_EDGE_INTERVAL : FOREST_TRACE_GPU_INTERVAL);
+ 	RB_ForestShadowLog("F frame=%d t=%d game=%d org=%.3f,%.3f,%.3f dir=%.4f,%.4f,%.4f mask=%d\n",
+ 		view->frameCount, now, backEnd.refdef.time, backEnd.refdef.vieworg[0], backEnd.refdef.vieworg[1],
+ 		backEnd.refdef.vieworg[2], view->or.axis[0][0], view->or.axis[0][1], view->or.axis[0][2], haveMask);
+ 	gpuStart = gpu ? ri.Milliseconds() : 0;
+ 	if (gpu && forestTrace.mark) {
+ 		forestTrace.mark = qfalse;
+-		if (!RB_ForestShadowAddAnchor(sceneFbo, now)) {
++		if (RB_ForestShadowAddAnchor(sceneFbo, now, 0, 0)) {
++			if (forestTrace.edge) {
++				int dx = MAX(4, view->viewportWidth / 40);
++				int dy = MAX(4, view->viewportHeight / 28);
++				RB_ForestShadowAddAnchor(sceneFbo, now, -dx, 0);
++				RB_ForestShadowAddAnchor(sceneFbo, now, dx, 0);
++				RB_ForestShadowAddAnchor(sceneFbo, now, 0, -dy);
++				RB_ForestShadowAddAnchor(sceneFbo, now, 0, dy);
++			}
++		} else {
+ 			RB_ForestShadowLog("MARK_FAILED t=%d reason=no_scene_depth\n", now);
+-			ri.Printf(PRINT_ALL, "Forest shadow trace: aim at ground and use dw_forest_shadow mark.\n");
++			ri.Printf(PRINT_ALL, "Forest shadow trace: aim at ground and repeat start.\n");
+ 		}
+ 	}
+-	if (haveMask && sceneFbo) {
++	if (haveMask && sceneFbo && (gpu || !forestTrace.edge)) {
+ 		for (i = 0; i < forestTrace.count; ++i)
+ 			RB_ForestShadowSampleAnchor(i, sceneFbo, tr.screenShadowFbo,
+ 				r_shadowCascadeZFar->integer != 0 ? 0 : 3, now, gpu);
+@@ -260,15 +282,17 @@ static void RB_ForestShadowCapture(FBO_t *sceneFbo, qboolean haveMask)
+ 	if (gpu) {
+ 		const int *stamp = tr.volumetricSunCsmRenderFrame;
+ 		const vec4_t *sun = &backEnd.refdef.sunDir;
++		forestTrace.colorFrame = view->frameCount;
+ 		++forestTrace.samples;
+ 		forestTrace.lastSample = now;
+-		RB_ForestShadowLog("G frame=%d source=%d sun=%.6f,%.6f,%.6f stamp=%d,%d,%d,%d cascade_far=%.2f filter=%d edge=%d receiver=%d layers=%d msaa=%d vol=%d ssgi=%d spec=%d pbr=%d rays=%d blur=%d transition=%d read_ms=%d\n",
++		RB_ForestShadowLog("G frame=%d source=%d sun=%.6f,%.6f,%.6f stamp=%d,%d,%d,%d cascade_far=%.2f filter=%d edge=%d receiver=%d layers=%d msaa=%d vol=%d ssgi=%d spec=%d pbr=%d rays=%d blur=%d transition=%d grid=%d read_ms=%d\n",
+ 			view->frameCount, tr.sunCsmSource, (*sun)[0], (*sun)[1], (*sun)[2],
+ 			stamp[0], stamp[1], stamp[2], stamp[3], r_shadowCascadeZFar->value,
+ 			r_shadowFilter->integer, r_dwSunShadowEdgeAA->integer, r_dwSunShadowReceiverAA->integer,
+ 			backEnd.sunShadowReceiverLayers, r_ext_framebuffer_multisample->integer, r_volumetricSunMode->integer,
+ 			r_ssgi->integer, r_specularMapping->integer, r_pbr->integer, r_drawSunRays->integer,
+-			r_shadowBlur->integer, RB_ForestShadowTransitionEnabled(), ri.Milliseconds() - gpuStart);
++			r_shadowBlur->integer, RB_ForestShadowTransitionEnabled(),
++			R_ForestShadowStableGridEnabled(), ri.Milliseconds() - gpuStart);
+ 		FBO_Bind(restore);
+ 	}
+ 	if (now - forestTrace.lastWrite >= 2000) {
+@@ -276,3 +300,26 @@ static void RB_ForestShadowCapture(FBO_t *sceneFbo, qboolean haveMask)
+ 		forestTrace.lastWrite = now;
+ 	}
+ }
++
++static void RB_ForestShadowColorStage(FBO_t *fbo, const char *stage)
++{
++	FBO_t *restore = glState.currentFBO;
++	int i;
++
++	if (!forestTrace.active || !forestTrace.edge || !fbo || backEnd.viewParms.isPortal ||
++		backEnd.viewParms.frameCount != forestTrace.colorFrame ||
++		(backEnd.refdef.rdflags & (RDF_NOWORLDMODEL | RDF_SKYBOXPORTAL | RDF_HYPERSPACE)))
++		return;
++	for (i = 0; i < forestTrace.count; ++i) {
++		const forestShadowPoint_t *probe = &forestTrace.anchors[i];
++		const int x = probe->pixel[0], y = probe->pixel[1];
++		vec4_t color = {0};
++		if (!probe->visible || x < 0 || y < 0 || x >= fbo->width || y >= fbo->height)
++			continue;
++		FBO_Bind(fbo);
++		qglReadPixels(x, y, 1, 1, GL_RGBA, GL_FLOAT, color);
++		RB_ForestShadowLog("L frame=%d a=%d stage=%s rgb=%.6f,%.6f,%.6f\n",
++			forestTrace.colorFrame, i, stage, color[0], color[1], color[2]);
++	}
++	FBO_Bind(restore);
++}
+diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+index eeb57e6..7c6e349 100644
+--- a/SP/code/rend2/tr_init.c
++++ b/SP/code/rend2/tr_init.c
+@@ -489,6 +489,7 @@ cvar_t  *r_shadowFilter;
+ cvar_t  *r_dwSunShadowEdgeAA;
+ cvar_t  *r_dwSunShadowReceiverAA;
+ cvar_t  *r_dwForestShadowTransition;
++cvar_t  *r_dwForestShadowStableGrid;
+ cvar_t  *r_shadowBlur;
+ cvar_t  *r_shadowMapSize;
+ cvar_t  *r_shadowCascadeZNear;
+@@ -2285,6 +2286,8 @@ void R_Register( void ) {
+ 	ri.Cvar_CheckRange(r_dwSunShadowReceiverAA, 0, 1, qtrue);
+ 	r_dwForestShadowTransition = ri.Cvar_Get("r_dwForestShadowTransition", "0", CVAR_TEMP);
+ 	ri.Cvar_CheckRange(r_dwForestShadowTransition, 0, 1, qtrue);
++	r_dwForestShadowStableGrid = ri.Cvar_Get("r_dwForestShadowStableGrid", "0", CVAR_TEMP);
++	ri.Cvar_CheckRange(r_dwForestShadowStableGrid, 0, 1, qtrue);
+ 	r_shadowBlur = ri.Cvar_Get("r_shadowBlur", "0", CVAR_ARCHIVE | CVAR_LATCH);
+ 	r_shadowMapSize = ri.Cvar_Get("r_shadowMapSize", "1024", CVAR_ARCHIVE | CVAR_LATCH);
+ 	r_shadowCascadeZNear = ri.Cvar_Get( "r_shadowCascadeZNear", "8", CVAR_ARCHIVE | CVAR_LATCH );
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index eeaad46..5c71952 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -2769,6 +2769,7 @@ extern  cvar_t  *r_shadowFilter;
+ extern  cvar_t  *r_dwSunShadowEdgeAA;
+ extern  cvar_t  *r_dwSunShadowReceiverAA;
+ extern  cvar_t  *r_dwForestShadowTransition;
++extern  cvar_t  *r_dwForestShadowStableGrid;
+ extern  cvar_t  *r_shadowBlur;
+ extern  cvar_t  *r_shadowMapSize;
+ extern  cvar_t  *r_shadowCascadeZNear;
+@@ -2843,6 +2844,7 @@ unsigned int R_ArchitecturalBrushKey(const trRefEntity_t *entities, int count, c
+ void R_RenderFireVolumetricSyntheticShadows(const refdef_t *fd); // DARKWOLF_FIREVOL_OCCLUSION_PRODUCTION_V1
+ void R_RenderPshadowMaps(const refdef_t *fd);
+ void R_RenderSunShadowMaps(const refdef_t *fd, int level);
++qboolean R_ForestShadowStableGridEnabled(void);
+ void R_DWForestShadowTrace_f(void);
+ void R_DWForestShadowTraceStop(void);
+ void R_RenderCubemapSide( int cubemapIndex, int cubemapSide, qboolean subscene );
+diff --git a/SP/code/rend2/tr_main.c b/SP/code/rend2/tr_main.c
+index dc96efb..d24cbe4 100644
+--- a/SP/code/rend2/tr_main.c
++++ b/SP/code/rend2/tr_main.c
+@@ -4920,6 +4920,15 @@ static qboolean s_forceSunClockInitialized = qfalse;
+ static int s_forceSunClockLastTime = 0;
+ static double s_forceSunClockPhase = 0.0;
+ 
++#include "tr_forest_shadow_grid.inc"
++
++qboolean R_ForestShadowStableGridEnabled(void)
++{
++	return r_dwForestShadowStableGrid->integer && r_forceSun->integer == 1 &&
++		r_shadowFilter->integer >= 4 && r_shadowCascadeZFar->integer && tr.world &&
++		!Q_stricmp(tr.world->baseName, "forest");
++}
++
+ void R_RenderSunShadowMaps(const refdef_t *fd, int level)
+ {
+ 	viewParms_t		shadowParms;
+@@ -5305,7 +5314,19 @@ void R_RenderSunShadowMaps(const refdef_t *fd, int level)
+ 		//
+ 		// REND2_SUN_3C1_V2_CASCADE_TEXEL_STABILIZATION_FILTER3: r_shadowFilter 3 keeps the existing FILTER2 PCF,
+ 		// but enables the existing texel-grid snap for camera-dependent sun cascades 0-2.
+-		if (lightViewIndependentOfCameraView || (r_shadowFilter->integer >= 3 && level != 3))
++		if (level != 3 && R_ForestShadowStableGridEnabled() && splitZFar > 0.0f &&
++			tr.sunShadowFbo[level]->width > 8 && tr.sunShadowFbo[level]->height > 8 &&
++			lightviewBounds[1][1] > lightviewBounds[0][1] && lightviewBounds[1][2] > lightviewBounds[0][2])
++		{
++			// Quantize each extent before snapping in absolute light-space coordinates.
++			// Camera translation can then move this cascade by whole texels only.
++			const float quantum = splitZFar / 32.0f;
++			R_SnapForestShadowAxis(&lightviewBounds[0][1], &lightviewBounds[1][1],
++				DotProduct(lightOrigin, lightViewAxis[1]), quantum, tr.sunShadowFbo[level]->width);
++			R_SnapForestShadowAxis(&lightviewBounds[0][2], &lightviewBounds[1][2],
++				DotProduct(lightOrigin, lightViewAxis[2]), quantum, tr.sunShadowFbo[level]->height);
++		}
++		else if (lightViewIndependentOfCameraView || (r_shadowFilter->integer >= 3 && level != 3))
+ 		{
+ 			float cascadeBound, worldUnitsPerTexel, invWorldUnitsPerTexel;
+ 
+diff --git a/SP/code/rend2/tr_scene.c b/SP/code/rend2/tr_scene.c
+index fede223..e7a899b 100644
+--- a/SP/code/rend2/tr_scene.c
++++ b/SP/code/rend2/tr_scene.c
+@@ -6726,6 +6726,7 @@ typedef struct {
+ 	float fovX, fovY;
+ 	float cascadeNear, cascadeFar, cascadeBias;
+ 	int shadowFilter;
++	qboolean forestStableGrid;
+ 	// DARKWOLF_CSM_PRIMARY_VIEW_AREAMASK_V1: cache visibility of the MAIN world, not the preceding portal scene.
+ 	byte primaryAreaMask[MAX_MAP_AREA_BYTES];
+ } forceSunVisibleCsmState_t;
+@@ -6754,7 +6755,8 @@ static qboolean R_ForceSunVisibleNeedsReprime(const refdef_t *fd)
+ 		s_forceSunVisibleCsmState.cascadeNear != r_shadowCascadeZNear->value ||
+ 		s_forceSunVisibleCsmState.cascadeFar != r_shadowCascadeZFar->value ||
+ 		s_forceSunVisibleCsmState.cascadeBias != r_shadowCascadeZBias->value ||
+-		s_forceSunVisibleCsmState.shadowFilter != r_shadowFilter->integer)
++		s_forceSunVisibleCsmState.shadowFilter != r_shadowFilter->integer ||
++		s_forceSunVisibleCsmState.forestStableGrid != R_ForestShadowStableGridEnabled())
+ 		return qtrue;
+ 	VectorSubtract(fd->vieworg, s_forceSunVisibleCsmState.vieworg, delta);
+ 	if (DotProduct(delta, delta) > FORCE_SUN_CSM_CUT_DISTANCE_SQ ||
+@@ -6775,6 +6777,7 @@ static void R_ForceSunVisibleRemember(const refdef_t *fd)
+ 	s_forceSunVisibleCsmState.cascadeFar = r_shadowCascadeZFar->value;
+ 	s_forceSunVisibleCsmState.cascadeBias = r_shadowCascadeZBias->value;
+ 	s_forceSunVisibleCsmState.shadowFilter = r_shadowFilter->integer;
++	s_forceSunVisibleCsmState.forestStableGrid = R_ForestShadowStableGridEnabled();
+ 	// DARKWOLF_CSM_PRIMARY_VIEW_AREAMASK_V1: snapshot from the primary fd (never the shared portal refdef).
+ 	Com_Memcpy(s_forceSunVisibleCsmState.primaryAreaMask, fd->areamask,
+ 		sizeof(s_forceSunVisibleCsmState.primaryAreaMask));
