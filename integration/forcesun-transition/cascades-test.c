@@ -149,14 +149,33 @@ int main(void)
     fixedFootprint.integer = 1;
     fd.vieworg[0] = 10.0f;
     check_view(&fd, 30, 0, direct, 15);
-    assert(R_ForestShadowFootprintActive());
+    assert(R_ForestShadowFootprintMode() == 1);
+    assert(R_ForestShadowCoverage(&fd, 0) == &fd);
+    assert(R_ForestShadowCoverage(&fd, 1) != &fd);
+    assert(R_ForestShadowCoverage(&fd, 2) != &fd);
+    assert(R_ForestShadowCoverage(&fd, 3) == &fd);
     fd.vieworg[0] = 42.0f;
     check_view(&fd, 31, 0, direct, 1);
     assert(s_forestShadowFootprint.view.vieworg[0] == 10.0f);
-    fixedFootprint.integer = 0;
+    fixedFootprint.integer = 2;
     check_view(&fd, 32, 0, direct, 15);
-    assert(!R_ForestShadowFootprintActive());
+    assert(R_ForestShadowFootprintMode() == 2);
+    assert(R_ForestShadowCoverage(&fd, 0)->vieworg[0] == 42.0f);
+    assert(R_ForestShadowCoverage(&fd, 1) == R_ForestShadowCoverage(&fd, 0));
+    assert(R_ForestShadowCoverage(&fd, 2) == R_ForestShadowCoverage(&fd, 0));
+    assert(R_ForestShadowCoverage(&fd, 3) == &fd);
+    fd.vieworg[0] = 110.0f;
+    check_view(&fd, 33, 0, direct, 1);
+    assert(R_ForestShadowCoverage(&fd, 0)->vieworg[0] == 42.0f);
+    fixedFootprint.integer = 1;
+    check_view(&fd, 34, 0, direct, 15);
+    assert(R_ForestShadowCoverage(&fd, 0) == &fd);
+    assert(R_ForestShadowCoverage(&fd, 2)->vieworg[0] == 110.0f);
+    fixedFootprint.integer = 0;
+    check_view(&fd, 35, 0, direct, 15);
+    assert(R_ForestShadowFootprintMode() == 0);
+    assert(R_ForestShadowCoverage(&fd, 2) == &fd);
 
-    puts("PASS sun-source transitions, caster update cadence, grid and footprint rollback");
+    puts("PASS sun-source transitions, caster update cadence, grid and all footprint modes");
     return 0;
 }

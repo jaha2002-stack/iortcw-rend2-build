@@ -1,0 +1,101 @@
+diff --git a/SP/code/rend2/tr_forest_shadow_trace.inc b/SP/code/rend2/tr_forest_shadow_trace.inc
+index e321ad7..db15858 100644
+--- a/SP/code/rend2/tr_forest_shadow_trace.inc
++++ b/SP/code/rend2/tr_forest_shadow_trace.inc
+@@ -292,7 +292,7 @@ static void RB_ForestShadowCapture(FBO_t *sceneFbo, qboolean haveMask)
+ 			backEnd.sunShadowReceiverLayers, r_ext_framebuffer_multisample->integer, r_volumetricSunMode->integer,
+ 			r_ssgi->integer, r_specularMapping->integer, r_pbr->integer, r_drawSunRays->integer,
+ 			r_shadowBlur->integer, RB_ForestShadowTransitionEnabled(),
+-			R_ForestShadowStableGridEnabled(), R_ForestShadowFootprintActive(), ri.Milliseconds() - gpuStart);
++			R_ForestShadowStableGridEnabled(), R_ForestShadowFootprintMode(), ri.Milliseconds() - gpuStart);
+ 		FBO_Bind(restore);
+ 	}
+ 	if (now - forestTrace.lastWrite >= 2000) {
+diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+index a8bbe2a..f04a1a1 100644
+--- a/SP/code/rend2/tr_init.c
++++ b/SP/code/rend2/tr_init.c
+@@ -2290,7 +2290,7 @@ void R_Register( void ) {
+ 	r_dwForestShadowStableGrid = ri.Cvar_Get("r_dwForestShadowStableGrid", "0", CVAR_TEMP);
+ 	ri.Cvar_CheckRange(r_dwForestShadowStableGrid, 0, 1, qtrue);
+ 	r_dwForestShadowFixedFootprint = ri.Cvar_Get("r_dwForestShadowFixedFootprint", "0", CVAR_TEMP);
+-	ri.Cvar_CheckRange(r_dwForestShadowFixedFootprint, 0, 1, qtrue);
++	ri.Cvar_CheckRange(r_dwForestShadowFixedFootprint, 0, 2, qtrue);
+ 	r_shadowBlur = ri.Cvar_Get("r_shadowBlur", "0", CVAR_ARCHIVE | CVAR_LATCH);
+ 	r_shadowMapSize = ri.Cvar_Get("r_shadowMapSize", "1024", CVAR_ARCHIVE | CVAR_LATCH);
+ 	r_shadowCascadeZNear = ri.Cvar_Get( "r_shadowCascadeZNear", "8", CVAR_ARCHIVE | CVAR_LATCH );
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index 8d4a11d..6dad2a5 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -2847,7 +2847,7 @@ void R_RenderPshadowMaps(const refdef_t *fd);
+ void R_RenderSunShadowMaps(const refdef_t *fd, int level);
+ qboolean R_ForestShadowStableGridEnabled(void);
+ qboolean R_UpdateForestShadowFootprint(const refdef_t *fd);
+-qboolean R_ForestShadowFootprintActive(void);
++int R_ForestShadowFootprintMode(void);
+ void R_DWForestShadowTrace_f(void);
+ void R_DWForestShadowTraceStop(void);
+ void R_RenderCubemapSide( int cubemapIndex, int cubemapSide, qboolean subscene );
+diff --git a/SP/code/rend2/tr_main.c b/SP/code/rend2/tr_main.c
+index 0ad4fb7..fa7b41c 100644
+--- a/SP/code/rend2/tr_main.c
++++ b/SP/code/rend2/tr_main.c
+@@ -4933,38 +4933,48 @@ static struct {
+ 	const world_t *world;
+ 	refdef_t view;
+ 	int lastTime;
++	int mode;
+ } s_forestShadowFootprint;
+ 
+-qboolean R_ForestShadowFootprintActive(void)
++int R_ForestShadowFootprintMode(void)
+ {
+-	return s_forestShadowFootprint.world && s_forestShadowFootprint.world == tr.world;
++	return s_forestShadowFootprint.world == tr.world ? s_forestShadowFootprint.mode : 0;
+ }
+ 
+ qboolean R_UpdateForestShadowFootprint(const refdef_t *fd)
+ {
++	const int mode = r_dwForestShadowFixedFootprint->integer;
+ 	qboolean changed;
+ 
+-	if (!r_dwForestShadowFixedFootprint->integer || !R_ForestShadowStableGridEnabled()) {
+-		changed = (s_forestShadowFootprint.world != NULL);
++	if (!mode || !R_ForestShadowStableGridEnabled()) {
++		changed = (s_forestShadowFootprint.mode != 0);
++		s_forestShadowFootprint.mode = 0;
+ 		s_forestShadowFootprint.world = NULL;
+ 		return changed;
+ 	}
+-	changed = !R_ForestShadowFootprintActive() || fd->time < s_forestShadowFootprint.lastTime ||
++	changed = mode != R_ForestShadowFootprintMode() || fd->time < s_forestShadowFootprint.lastTime ||
+ 		fd->fov_x != s_forestShadowFootprint.view.fov_x || fd->fov_y != s_forestShadowFootprint.view.fov_y;
+ 	if (changed) {
+ 		s_forestShadowFootprint.world = tr.world;
+ 		s_forestShadowFootprint.view = *fd;
++		s_forestShadowFootprint.mode = mode;
+ 	}
+ 	s_forestShadowFootprint.lastTime = fd->time;
+ 	return changed;
+ }
+ 
++static const refdef_t *R_ForestShadowCoverage(const refdef_t *fd, int level)
++{
++	const int mode = R_ForestShadowFootprintMode();
++	if (mode && level < 3 && (level > 0 || mode == 2))
++		return &s_forestShadowFootprint.view;
++	return fd;
++}
++
+ void R_RenderSunShadowMaps(const refdef_t *fd, int level)
+ {
+-	// Retain the middle cascade projections for the marked test area.
+-	// The game time, near map and per-cascade caster updates remain live.
+-	const refdef_t *coverage = (level == 1 || level == 2) && R_ForestShadowFootprintActive()
+-		? &s_forestShadowFootprint.view : fd;
++	// Restrict the optional footprint to the camera cascades. Keep caster time live.
++	const refdef_t *coverage = R_ForestShadowCoverage(fd, level);
+ 	viewParms_t		shadowParms;
+ 	vec4_t lightDir, lightCol;
+ 	vec3_t lightViewAxis[3];
