@@ -1,0 +1,146 @@
+diff --git a/SP/code/rend2/glsl/shadowmask_fp.glsl b/SP/code/rend2/glsl/shadowmask_fp.glsl
+index 5598418..171280f 100644
+--- a/SP/code/rend2/glsl/shadowmask_fp.glsl
++++ b/SP/code/rend2/glsl/shadowmask_fp.glsl
+@@ -18,7 +18,7 @@ uniform mat4      u_ShadowMvp4;
+ #endif
+ 
+ uniform vec3   u_ViewOrigin;
+-uniform vec4   u_ViewInfo; // zfar / znear, zfar, depth sample count or zero
++uniform vec4   u_ViewInfo; // zfar / znear, zfar, depth sample count, Forest transition
+ 
+ varying vec2   var_DepthTex;
+ varying vec3   var_ViewDir;
+@@ -106,6 +106,42 @@ float cascadeBlend(const vec4 shadowpos)
+ 	return smoothstep(0.82, 0.98, max(edge.x, edge.y));
+ }
+ 
++#if defined(USE_SHADOW_CASCADE)
++void accumulateCascade(const sampler2DShadow shadowmap, const vec4 shadowpos,
++                       inout float result, inout float remaining, inout float fallback)
++{
++	if (!shadowCoordInside(shadowpos))
++		return;
++
++	vec3 edge = abs(shadowpos.xyz) / abs(shadowpos.w);
++	float weight = 1.0 - smoothstep(0.82, 0.98, max(edge.z, max(edge.x, edge.y)));
++	fallback = sampleShadow(shadowmap, shadowpos);
++	result += remaining * weight * fallback;
++	remaining *= 1.0 - weight;
++}
++
++float forestCascadeShadow(const vec4 biasPos, const vec4 shadowpos)
++{
++	float result = 0.0;
++	float remaining = 1.0;
++	float fallback = 1.0;
++
++	accumulateCascade(u_ShadowMap, shadowpos, result, remaining, fallback);
++	if (remaining > 0.0)
++		accumulateCascade(u_ShadowMap2, u_ShadowMvp2 * biasPos, result, remaining, fallback);
++	if (remaining > 0.0)
++		accumulateCascade(u_ShadowMap3, u_ShadowMvp3 * biasPos, result, remaining, fallback);
++	if (remaining > 0.0)
++	{
++		vec4 worldShadowPos = u_ShadowMvp4 * biasPos;
++		// Preserve the last available map if the world cascade also misses this point.
++		if (shadowCoordInside(worldShadowPos))
++			fallback = sampleShadow(u_ShadowMap4, worldShadowPos);
++	}
++	return result + remaining * fallback;
++}
++#endif
++
+ float receiverShadow(float depth)
+ {
+ 	float result;
+@@ -116,6 +152,9 @@ float receiverShadow(float depth)
+ 	vec4 shadowpos = u_ShadowMvp * biasPos;
+ 
+ #if defined(USE_SHADOW_CASCADE)
++	if (u_ViewInfo.w > 0.5)
++		return forestCascadeShadow(biasPos, shadowpos);
++
+ 	/* Project only cascades needed by selection or the unchanged overlap blend. */
+ 	if (shadowCoordInside(shadowpos))
+ 	{
+diff --git a/SP/code/rend2/tr_backend.c b/SP/code/rend2/tr_backend.c
+index 632ed2e..8326c3c 100644
+--- a/SP/code/rend2/tr_backend.c
++++ b/SP/code/rend2/tr_backend.c
+@@ -2643,6 +2643,7 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 					GLSL_SetUniformVec3(&tr.shadowmaskShader, UNIFORM_VIEWUP, viewVector);
+ 
+ 					viewInfo[2] = backEnd.sunShadowReceiverLayers ? tr.volumetricCoverageSamples : 0.0f;
++					viewInfo[3] = RB_ForestShadowTransitionEnabled() ? 1.0f : 0.0f;
+ 					GLSL_SetUniformVec4(&tr.shadowmaskShader, UNIFORM_VIEWINFO, viewInfo);
+ 				}
+ 
+diff --git a/SP/code/rend2/tr_forest_shadow_trace.inc b/SP/code/rend2/tr_forest_shadow_trace.inc
+index 0f7193c..d084a08 100644
+--- a/SP/code/rend2/tr_forest_shadow_trace.inc
++++ b/SP/code/rend2/tr_forest_shadow_trace.inc
+@@ -17,6 +17,14 @@ static struct {
+ 	forestShadowPoint_t anchors[FOREST_TRACE_POINTS];
+ } forestTrace;
+ 
++static qboolean RB_ForestShadowTransitionEnabled(void)
++{
++	return r_dwForestShadowTransition->integer && r_shadowCascadeZFar->integer && tr.world &&
++		!Q_stricmp(tr.world->baseName, "forest") && !backEnd.viewParms.isPortal &&
++		!backEnd.viewParms.isMirror && !backEnd.viewParms.targetFbo &&
++		!(backEnd.refdef.rdflags & (RDF_NOWORLDMODEL | RDF_SKYBOXPORTAL));
++}
++
+ static void RB_ForestShadowLog(const char *fmt, ...)
+ {
+ 	char line[512];
+@@ -254,13 +262,13 @@ static void RB_ForestShadowCapture(FBO_t *sceneFbo, qboolean haveMask)
+ 		const vec4_t *sun = &backEnd.refdef.sunDir;
+ 		++forestTrace.samples;
+ 		forestTrace.lastSample = now;
+-		RB_ForestShadowLog("G frame=%d source=%d sun=%.6f,%.6f,%.6f stamp=%d,%d,%d,%d cascade_far=%.2f filter=%d edge=%d receiver=%d layers=%d msaa=%d vol=%d ssgi=%d spec=%d pbr=%d rays=%d blur=%d read_ms=%d\n",
++		RB_ForestShadowLog("G frame=%d source=%d sun=%.6f,%.6f,%.6f stamp=%d,%d,%d,%d cascade_far=%.2f filter=%d edge=%d receiver=%d layers=%d msaa=%d vol=%d ssgi=%d spec=%d pbr=%d rays=%d blur=%d transition=%d read_ms=%d\n",
+ 			view->frameCount, tr.sunCsmSource, (*sun)[0], (*sun)[1], (*sun)[2],
+ 			stamp[0], stamp[1], stamp[2], stamp[3], r_shadowCascadeZFar->value,
+ 			r_shadowFilter->integer, r_dwSunShadowEdgeAA->integer, r_dwSunShadowReceiverAA->integer,
+ 			backEnd.sunShadowReceiverLayers, r_ext_framebuffer_multisample->integer, r_volumetricSunMode->integer,
+ 			r_ssgi->integer, r_specularMapping->integer, r_pbr->integer, r_drawSunRays->integer,
+-			r_shadowBlur->integer, ri.Milliseconds() - gpuStart);
++			r_shadowBlur->integer, RB_ForestShadowTransitionEnabled(), ri.Milliseconds() - gpuStart);
+ 		FBO_Bind(restore);
+ 	}
+ 	if (now - forestTrace.lastWrite >= 2000) {
+diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+index f4448da..eeb57e6 100644
+--- a/SP/code/rend2/tr_init.c
++++ b/SP/code/rend2/tr_init.c
+@@ -488,6 +488,7 @@ cvar_t  *r_sunShadows;
+ cvar_t  *r_shadowFilter;
+ cvar_t  *r_dwSunShadowEdgeAA;
+ cvar_t  *r_dwSunShadowReceiverAA;
++cvar_t  *r_dwForestShadowTransition;
+ cvar_t  *r_shadowBlur;
+ cvar_t  *r_shadowMapSize;
+ cvar_t  *r_shadowCascadeZNear;
+@@ -2282,6 +2283,8 @@ void R_Register( void ) {
+ 	ri.Cvar_CheckRange(r_dwSunShadowEdgeAA, 0, 2, qtrue);
+ 	r_dwSunShadowReceiverAA = ri.Cvar_Get("r_dwSunShadowReceiverAA", "1", CVAR_TEMP);
+ 	ri.Cvar_CheckRange(r_dwSunShadowReceiverAA, 0, 1, qtrue);
++	r_dwForestShadowTransition = ri.Cvar_Get("r_dwForestShadowTransition", "0", CVAR_TEMP);
++	ri.Cvar_CheckRange(r_dwForestShadowTransition, 0, 1, qtrue);
+ 	r_shadowBlur = ri.Cvar_Get("r_shadowBlur", "0", CVAR_ARCHIVE | CVAR_LATCH);
+ 	r_shadowMapSize = ri.Cvar_Get("r_shadowMapSize", "1024", CVAR_ARCHIVE | CVAR_LATCH);
+ 	r_shadowCascadeZNear = ri.Cvar_Get( "r_shadowCascadeZNear", "8", CVAR_ARCHIVE | CVAR_LATCH );
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index bc45d5e..eeaad46 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -2768,6 +2768,7 @@ extern  cvar_t  *r_sunShadows;
+ extern  cvar_t  *r_shadowFilter;
+ extern  cvar_t  *r_dwSunShadowEdgeAA;
+ extern  cvar_t  *r_dwSunShadowReceiverAA;
++extern  cvar_t  *r_dwForestShadowTransition;
+ extern  cvar_t  *r_shadowBlur;
+ extern  cvar_t  *r_shadowMapSize;
+ extern  cvar_t  *r_shadowCascadeZNear;
