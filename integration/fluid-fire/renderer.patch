@@ -1,0 +1,300 @@
+diff --git a/SP/code/rend2/glsl/generic_fp.glsl b/SP/code/rend2/glsl/generic_fp.glsl
+index 8956296..618d4fe 100644
+--- a/SP/code/rend2/glsl/generic_fp.glsl
++++ b/SP/code/rend2/glsl/generic_fp.glsl
+@@ -4,6 +4,9 @@
+ uniform sampler2D u_DiffuseMap;
+ uniform sampler2D u_ScreenDepthMap;
+ 
++#ifdef DW_FLAME_FLOW
++uniform vec3 u_FlameFlow;
++#endif
+ uniform int       u_AlphaTest;
+ uniform vec4      u_ViewInfo;
+ uniform vec2      u_InvTexRes;
+@@ -21,7 +24,24 @@ float FST1LinearDepth(float rawDepth)
+ 
+ void main()
+ {
++#ifdef DW_FLAME_FLOW
++	// Advect two waves up the local flame. Pin all four card edges and the base.
++	vec2 uv = fract(var_DiffuseTex);
++	float t = u_FlameFlow.x;
++	vec2 edge = smoothstep(vec2(0.0), vec2(0.15), min(uv, 1.0 - uv));
++	float height = 1.0 - clamp(uv.y, 0.0, 1.0);
++	float weight = edge.x * edge.y * height * u_FlameFlow.y;
++	float roll = sin(uv.y * 11.0 + t * 5.3 + 1.1 * sin(t * 2.1 + uv.x * 5.0));
++	float curl = sin(uv.y * 23.0 + t * 8.2 + uv.x * 9.0 + roll);
++	vec2 drift = vec2(0.094 * roll + 0.046 * curl, 0.055 * curl * roll);
++	vec4 color = texture2D(u_DiffuseMap, var_DiffuseTex + weight * drift);
++	float core = smoothstep(0.18, 0.88, color.r * color.a);
++	color.rgb *= 1.0 + weight * (core - 0.5) * 0.22 * (1.0 - clamp(color.rgb, 0.0, 1.0));
++	if (u_FlameFlow.z > 0.5)
++		color.rgb = vec3(0.0, color.r, color.r);
++#else
+ 	vec4 color  = texture2D(u_DiffuseMap, var_DiffuseTex);
++#endif
+ 
+ 	float alpha = color.a * var_Color.a;
+ 	if (u_AlphaTest == 1)
+diff --git a/SP/code/rend2/tr_glsl.c b/SP/code/rend2/tr_glsl.c
+index 64032b6..618bdf7 100644
+--- a/SP/code/rend2/tr_glsl.c
++++ b/SP/code/rend2/tr_glsl.c
+@@ -158,6 +158,7 @@ static uniformInfo_t uniformsInfo[] =
+ 	{ "u_ModelViewProjectionMatrix", GLSL_MAT16 },
+ 
+ 	{ "u_Time",          GLSL_FLOAT },
++	{ "u_FlameFlow", GLSL_VEC3 },
+ 	{ "u_VertexLerp" ,   GLSL_FLOAT },
+ 	{ "u_NormalScale",   GLSL_VEC4 },
+ 	{ "u_SpecularScale", GLSL_VEC4 },
+@@ -1103,6 +1104,18 @@ static void GLSL_InitNorwayFogProgram(shaderProgram_t *program, const char *name
+ 	GLSL_FinishGPUShader(program);
+ }
+ 
++shaderProgram_t *DW_FlameProgram(int flags)
++{
++	switch (flags)
++	{
++		case 0: return &tr.flameShader[0];
++		case GENERICDEF_USE_FOG: return &tr.flameShader[1];
++		case GENERICDEF_USE_FOG | GENERICDEF_USE_WOLF_FOG_LINEAR: return &tr.flameShader[2];
++		case GENERICDEF_USE_FOG | GENERICDEF_USE_WOLF_FOG_EXPONENTIAL: return &tr.flameShader[3];
++		default: return NULL;
++	}
++}
++
+ void GLSL_InitGPUShaders(void)
+ {
+ 	int             startTime, endTime;
+@@ -1185,6 +1198,25 @@ void GLSL_InitGPUShaders(void)
+ 
+ 		GLSL_FinishGPUShader(&tr.genericShader[i]);
+ 
++		// Only four static generic permutations can reach the flow path.
++		if (!r_externalGLSL->integer && (i == 0 || i == GENERICDEF_USE_FOG ||
++			i == (GENERICDEF_USE_FOG | GENERICDEF_USE_WOLF_FOG_LINEAR) ||
++			i == (GENERICDEF_USE_FOG | GENERICDEF_USE_WOLF_FOG_EXPONENTIAL)))
++		{
++			shaderProgram_t *flow = DW_FlameProgram(i);
++			Q_strcat(extradefines, 1024, "#define DW_FLAME_FLOW\n");
++			if (GLSL_InitGPUShaderInternal(flow, "generic", attribs, qtrue, extradefines,
++				qtrue, fallbackShader_generic_vp, fallbackShader_generic_fp, qtrue))
++			{
++				GLSL_InitUniforms(flow);
++				GLSL_SetUniformInt(flow, UNIFORM_DIFFUSEMAP, TB_DIFFUSEMAP);
++				GLSL_SetUniformInt(flow, UNIFORM_SCREENDEPTHMAP, TB_NORMALMAP);
++				GLSL_FinishGPUShader(flow);
++			}
++			else
++				ri.Printf(PRINT_WARNING, "DW fire: optional variant %d unavailable, using original material\n", i);
++		}
++
+ 		numGenShaders++;
+ 	}
+ 
+@@ -1932,6 +1964,8 @@ void GLSL_ShutdownGPUShaders(void)
+ 
+ 	for ( i = 0; i < GENERICDEF_COUNT; i++)
+ 		GLSL_DeleteGPUShader(&tr.genericShader[i]);
++	for (i = 0; i < ARRAY_LEN(tr.flameShader); ++i)
++		GLSL_DeleteGPUShader(&tr.flameShader[i]);
+ 
+ 	GLSL_DeleteGPUShader(&tr.textureColorShader);
+ 	GLSL_DeleteGPUShader(&tr.pbrPrefilterShader);
+diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
+index f04a1a1..b41f4ce 100644
+--- a/SP/code/rend2/tr_init.c
++++ b/SP/code/rend2/tr_init.c
+@@ -171,6 +171,7 @@ cvar_t  *r_ssgiEntityGuardMode;  // 0 v1.6, 1 symmetric 1 texel, 2 symmetric 2 t
+ cvar_t  *r_ssgiEntityMaskMode;   // 0 opaque-only depth mask, 1 include all non-world sorts
+ // REND2_FST_1_V1_1_SEMANTIC_FIRE_SMOKE_AUTOTEST
+ cvar_t  *r_softParticles;
++cvar_t *r_dwFluidFire, *r_dwFluidFireDebug;
+ cvar_t  *r_softParticleRange;
+ // REND2_FST_1_V1_2_FIRE_SMOKE_RANGE_TUNING
+ // REND2_FST_1_V1_3_PRODUCTION_CANDIDATE
+@@ -1739,6 +1740,10 @@ void R_Register( void ) {
+ 
+ 	// REND2_FST_1_V1_1_SEMANTIC_FIRE_SMOKE_AUTOTEST
+ 	// Safe engine default is OFF. Runtime test toggles do not require vid_restart.
++	r_dwFluidFire = ri.Cvar_Get("r_dwFluidFire", "0", CVAR_TEMP);
++	ri.Cvar_CheckRange(r_dwFluidFire, 0, 1, qtrue);
++	r_dwFluidFireDebug = ri.Cvar_Get("r_dwFluidFireDebug", "0", CVAR_TEMP);
++	ri.Cvar_CheckRange(r_dwFluidFireDebug, 0, 1, qtrue);
+ 	r_softParticles = ri.Cvar_Get( "r_softParticles", "1", CVAR_ARCHIVE );
+ 	ri.Cvar_CheckRange( r_softParticles, 0, 1, qtrue );
+ 	r_softParticleRange = ri.Cvar_Get( "r_softParticleRange", "24.0", CVAR_ARCHIVE );
+diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
+index 6dad2a5..7f122b7 100644
+--- a/SP/code/rend2/tr_local.h
++++ b/SP/code/rend2/tr_local.h
+@@ -580,6 +580,7 @@ typedef struct shader_s {
+ 	deformStage_t	deforms[MAX_SHADER_DEFORMS];
+ 
+ 	int			numUnfoggedPasses;
++	int flameClass;
+ 	shaderStage_t	*stages[MAX_SHADER_STAGES];		
+ 
+ 	void		(*optimalStageIteratorFunc)( void );
+@@ -916,6 +917,7 @@ typedef enum
+ 	UNIFORM_MODELVIEWPROJECTIONMATRIX,
+ 
+ 	UNIFORM_TIME,
++	UNIFORM_FLAMEFLOW,
+ 	UNIFORM_VERTEXLERP,
+ 	UNIFORM_NORMALSCALE,
+ 	UNIFORM_SPECULARSCALE,
+@@ -1973,6 +1975,7 @@ typedef struct {
+ 	// GPU shader programs
+ 	//
+ 	shaderProgram_t genericShader[GENERICDEF_COUNT];
++	shaderProgram_t flameShader[4];
+ 	shaderProgram_t textureColorShader;
+ 	shaderProgram_t pbrPrefilterShader; // PBR V3.1 GPU GGX cubemap convolution
+ 	shaderProgram_t pbrBrdfLutShader;   // PBR V3.1 split-sum DFG integration
+@@ -2346,6 +2349,7 @@ extern  cvar_t  *r_ssgiEntityGuardMode;
+ extern  cvar_t  *r_ssgiEntityMaskMode;
+ // REND2_FST_1_V1_1_SEMANTIC_FIRE_SMOKE_AUTOTEST
+ extern  cvar_t  *r_softParticles;
++extern  cvar_t *r_dwFluidFire, *r_dwFluidFireDebug;
+ extern  cvar_t  *r_softParticleRange;
+ // REND2_FST_1_V1_2_FIRE_SMOKE_RANGE_TUNING
+ // REND2_FST_1_V1_3_PRODUCTION_CANDIDATE
+@@ -3317,6 +3321,7 @@ void GLSL_SetUniformVec4(shaderProgram_t *program, int uniformNum, const vec4_t
+ void GLSL_SetUniformMat4(shaderProgram_t *program, int uniformNum, const mat4_t matrix);
+ void GLSL_SetUniformMat4BoneMatrix(shaderProgram_t *program, int uniformNum, /*const*/ mat4_t *matrix, int numMatricies);
+ 
++shaderProgram_t *DW_FlameProgram(int flags);
+ shaderProgram_t *GLSL_GetGenericShaderProgram(int stage, glfog_t *glFog);
+ 
+ /*
+diff --git a/SP/code/rend2/tr_shade.c b/SP/code/rend2/tr_shade.c
+index 24fcad0..5588b85 100644
+--- a/SP/code/rend2/tr_shade.c
++++ b/SP/code/rend2/tr_shade.c
+@@ -1947,6 +1947,15 @@ static qboolean DW_WorldCutoutEntity(void)
+     return model && model->type == MOD_BRUSH && model->bmodel;
+ }
+ 
++static qboolean DW_FlameMainView(void)
++{
++	return !backEnd.projection2D && !backEnd.depthFill && !backEnd.ssgiEntityDepthFill &&
++		!backEnd.viewParms.targetFbo && !backEnd.viewParms.isPortal && !backEnd.viewParms.isMirror &&
++		!(backEnd.viewParms.flags & (VPF_SHADOWMAP | VPF_DEPTHSHADOW | VPF_ORTHOGRAPHIC)) &&
++		!(backEnd.refdef.rdflags & (RDF_NOWORLDMODEL | RDF_SKYBOXPORTAL | RDF_DRAWINGSKY | RDF_SNOOPERVIEW)) &&
++		glState.currentFBO == tr.renderFbo;
++}
++
+ static void RB_IterateStagesGeneric( shaderCommands_t *input )
+ {
+ 	int stage;
+@@ -1971,6 +1980,7 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
+ 		qboolean fst13ForceGeneric = qfalse;
+ 		qboolean dwA2C = qfalse; // DARKWOLF_CAS_A2C_LUT_V01
+ 		int dwWorldA2CMode=0;
++		int flame = 0;
+ 
+ 		if ( !pStage )
+ 		{
+@@ -2134,12 +2144,29 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
+ 			}
+ 
+ 			sp = GLSL_GetGenericShaderProgram(stage, glFog);
++			if (r_dwFluidFire->integer && stage < 2 && input->shader->flameClass && DW_FlameMainView())
++			{
++				shaderProgram_t *flow = DW_FlameProgram(sp - tr.genericShader);
++				if (flow && flow->program)
++				{
++					sp = flow;
++					flame = input->shader->flameClass;
++				}
++			}
+ 
+ 			backEnd.pc.c_genericDraws++;
+ 		}
+ 
+ 		GLSL_BindProgram(sp);
+ 		R_FST1ApplyGenericStage(pStage, sp);
++		if (flame)
++		{
++			vec3_t params = { tess.shaderTime, flame == 1 ? 1.0f : 0.53f, r_dwFluidFireDebug->integer };
++			GLSL_SetUniformVec3(sp, UNIFORM_FLAMEFLOW, params);
++			if (r_dwFluidFireDebug->integer && !stage && !(tr.frameCount % 8))
++				ri.Printf(PRINT_ALL, "DW fire frame=%d material=%s class=%d main generic\n",
++					tr.frameCount, input->shader->name, flame);
++		}
+ 		GLSL_SetUniformFloat(sp, UNIFORM_MAPLIGHTINGBAKEDSCALE, input->mapLightingBakedScale); // DARKWOLF_MAP_LIGHTING_OVERRIDE_V0_1_ESCAPE1_SURFACE_BATCH_PROOF
+ 
+ 		GLSL_SetUniformMat4(sp, UNIFORM_MODELVIEWPROJECTIONMATRIX, glState.modelviewProjection);
+diff --git a/SP/code/rend2/tr_shader.c b/SP/code/rend2/tr_shader.c
+index 334e379..b4e381e 100644
+--- a/SP/code/rend2/tr_shader.c
++++ b/SP/code/rend2/tr_shader.c
+@@ -3642,6 +3642,57 @@ static void SortNewShader( void ) {
+ GeneratePermanentShader
+ ====================
+ */
++// Validate the final material once, after stage collapse and image resolution.
++static int DW_FlameClass(const shader_t *material)
++{
++	static const char *const torches[] = {
++		"xflame2", "xflame2_1200", "xflame2_nolight", "xflame2_1400",
++		"xflame2_400", "xflame2_600", "xflame2_800", "xflame2_1750",
++		"xflame2_1800", "xflame2_2250", "xflame2_3000", "xflame2_3250",
++		"xflame2_3750", "xflame2_5000", "xflame2_6000", "xflame2_7500",
++		"xflame2_2500_nolick", "xflame2_3500_nolick", "xflame2_5000_nolick",
++		"xflame2_1750_nolick", "xflame2_10000"
++	};
++	static const char *const candles[] = {
++		"c_flame_675", "c_flame_300", "c_flame_100", "c_flame_150", "c_flame_200",
++		"c_flame_10", "c_flame_10a", "c_flame_10b", "c_flame_10c"
++	};
++	int i, j, kind = 0, frames;
++	const char *name = material->name;
++	if (material->sort != SS_BLEND0 || material->numUnfoggedPasses != 3 ||
++		Q_stricmpn(name, "textures/sfx/", 13))
++		return 0;
++	for (i = 0; i < ARRAY_LEN(torches); ++i)
++		if (!Q_stricmp(name + 13, torches[i])) kind = 1;
++	for (i = 0; i < ARRAY_LEN(candles); ++i)
++		if (!Q_stricmp(name + 13, candles[i])) kind = 2;
++	if (!kind) return 0;
++	frames = kind == 1 ? 8 : 6;
++	for (i = 0; i < 2; ++i)
++	{
++		const shaderStage_t *stage = material->stages[i];
++		const textureBundle_t *bundle;
++		if (!stage || stage->glslShaderGroup || stage->rgbGen != CGEN_WAVEFORM ||
++			stage->rgbWave.func != (i ? GF_INVERSE_SAWTOOTH : GF_SAWTOOTH) ||
++			stage->stateBits != (GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE))
++			return 0;
++		bundle = &stage->bundle[0];
++		if (bundle->numImageAnimations != frames || bundle->tcGen != TCGEN_TEXTURE ||
++			bundle->numTexMods || bundle->imageAnimationSpeed != frames)
++			return 0;
++		for (j = 0; j < frames; ++j)
++		{
++			const char *prefix = kind == 1 ? "textures/sfx/flame" : "textures/sfx/c_flame";
++			int len = strlen(prefix);
++			const char *image = bundle->image[j] ? bundle->image[j]->imgName : "";
++			if (Q_stricmpn(image, prefix, len) || image[len] < '1' ||
++				image[len] > '0' + frames || Q_stricmp(image + len + 1, ".tga"))
++				return 0;
++		}
++	}
++	return kind;
++}
++
+ static shader_t *GeneratePermanentShader( void ) {
+ 	shader_t	*newShader;
+ 	int			i, b;
+@@ -3698,6 +3749,7 @@ static shader_t *GeneratePermanentShader( void ) {
+ 	newShader->next = hashTable[hash];
+ 	hashTable[hash] = newShader;
+ 
++	newShader->flameClass = DW_FlameClass(newShader);
+ 	return newShader;
+ }
+ 

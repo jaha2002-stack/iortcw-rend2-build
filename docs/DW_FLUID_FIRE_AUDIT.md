@@ -1,0 +1,5 @@
+# Material audit
+
+Escape1 BSP and local sfx.shader, confirmed during Linux registration. xflame2_5000, _2250, _3250 and _3750 use generic eight-frame sawtooth pairs. c_flame_10 and its a/b/c variants use generic six-frame pairs. Both use SRC_ALPHA, ONE and a separate flameball pass. Some UVs cross integer tile boundaries. Use local fractional coordinates only for the envelope, retain the continuous sampling coordinates. The _nolick and c_flame_100/150/200 materials observed on LightAll keep their existing path.
+
+Final registered shader selects the class. RB_BeginSurface resolves remaps before RB_IterateStagesGeneric. Only the first two animated generic passes in the main view qualify. Existing FST depth, FX9 response, blend, HDR and bloom follow the original order. No new scene depth read. CG_AddFlameChunks and CG_AddFlameSpriteToScene submit polys through RE_AddPolyToScene. These materials are excluded. Damage, merge, aggregate lights and volumetric selection stay in their original modules.
