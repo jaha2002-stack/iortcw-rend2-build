@@ -90,7 +90,7 @@ def main():
     assert {name for name in files if name.endswith(('.pk3', '.pk4', '.bsp'))} == set(manifest['unchanged_pk3'])
     files['SHA256SUMS.txt'] = checksum_index(files)
     write_zip(out / f'{NAME}.zip', files, root=NAME)
-    for name in ('PRODUCTION_MANIFEST.json', 'README_RU.md', 'PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md'):
+    for name in ('TEST_MANIFEST.json', 'README_RU.md'):
         (out / name).write_bytes(files[name])
     (out / 'SHA256SUMS.txt').write_bytes(checksum_index({path.name: path.read_bytes() for path in out.iterdir()}))
     print('Verified one renderer DLL replacement, 31 unchanged runtime files, original PK3 and shader scope.')
