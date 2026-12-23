@@ -17,12 +17,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 0
       - name: Validate provenance, apply audited patch and factory defaults
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          test "$(git rev-parse HEAD^)" = "$ACCEPTED"
+          baseline=3fe585690f428175db5ceb1f6a9a06b63d51e2b5
+          git merge-base --is-ancestor "$baseline" HEAD
+          test "$(git rev-parse "$baseline^")" = "$ACCEPTED"
+          git diff --exit-code "$baseline" HEAD -- . ':!.github/workflows/DW_FIRE_F061_PRODUCTION.yml' ':!integration/fluid-fire/production.py' ':!integration/fluid-fire/forest_pk3.py' ':!integration/fluid-fire/test_pk3.py'
           for pair in 51272000084:$ACCEPTED 50035831601:2811c2b1c99c46a1907242c942e02c41a5054f48; do
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/${pair%:*}" | jq -e --arg sha "${pair#*:}" '.conclusion=="success" and .head_sha==$sha'
           done
@@ -34,6 +37,7 @@ jobs:
           d0bc8be6e22ac574b0dbd37b9d5eb5b0d43f0b2939f2125c944f591843269440  incoming/base.zip
           b07e91a66652c22e8b2b6bb57fd23add59ef12a792d6e0e9395ab68be486ac1e  incoming/source.tar.gz
           SUMS
+          python3 -B integration/fluid-fire/test_pk3.py -v
           tar xzf incoming/source.tar.gz -C source --strip-components=1
           (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
           git -C source init -q
@@ -91,7 +95,7 @@ jobs:
           set -eo pipefail
           cd dist
           sha256sum -c SHA256SUMS.txt
-          jq -e --arg sha "$GITHUB_SHA" --arg tag "$TAG" --argjson run "$GITHUB_RUN_ID" '.promotion_commit==$sha and .promotion_run==$run and .production_tag==$tag and .tested_build_run==51272000084 and .changed_runtime_files==["renderer_sp_rend2_x64.dll"] and .new_defaults=={"r_dwFluidFire":2,"r_dwFlameStream":1,"r_dwHeatHaze":1,"r_dwFluidFireDebug":0}' PRODUCTION_MANIFEST.json
+          jq -e --arg sha "$GITHUB_SHA" --arg tag "$TAG" --argjson run "$GITHUB_RUN_ID" '.promotion_commit==$sha and .promotion_run==$run and .production_tag==$tag and .tested_build_run==51272000084 and .tested_build_commit==env.ACCEPTED and .unchanged_pk3=={"Main/zzzzzzz_dw_muzzle_flash_v2.pk3":"9469370921e894cdc9241bd29e1febd38a983256a15d08b336213bba2ccef147"} and .changed_runtime_files==["renderer_sp_rend2_x64.dll"] and .new_defaults=={"r_dwFluidFire":2,"r_dwFlameStream":1,"r_dwHeatHaze":1,"r_dwFluidFireDebug":0}' PRODUCTION_MANIFEST.json
           repo="repos/$GITHUB_REPOSITORY"
           gh api "$repo/git/matching-refs/tags/$TAG" | jq -e 'length==0'
           gh api --paginate --slurp "$repo/releases?per_page=100" | jq -e --arg tag "$TAG" 'all(.[][]; .tag_name!=$tag)'
@@ -107,3 +111,8 @@ jobs:
           gh api -X PATCH "$api" -F draft=false -F prerelease=false -f make_latest=false --jq .html_url
           gh api "$api" | jq -e '(.draft|not) and (.prerelease|not) and (.assets|length)==5'
           gh api "$api" --jq '.assets[] | [.browser_download_url,.digest] | @tsv'
+          for f in *; do
+            url=$(gh api "$api" | jq -er --arg name "$f" '.assets[] | select(.name==$name) | .browser_download_url')
+            curl -fsSL --retry 3 "$url" -o "$RUNNER_TEMP/$f"
+            cmp "$f" "$RUNNER_TEMP/$f"
+          done

@@ -3,6 +3,7 @@ import json, os, re, subprocess, sys, tarfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import package as p
+from forest_pk3 import verified, check_zip
 from prepare import digest, checksum_index, inspect_configs, inspect_binaries, unpack, write_source_archive, write_zip
 
 settings = {'r_dwFluidFire': 2, 'r_dwFlameStream': 1, 'r_dwHeatHaze': 1, 'r_dwFluidFireDebug': 0}
@@ -61,8 +62,9 @@ def package():
     expected[dll]['sha256'] = digest(runtime[dll])
     with TemporaryDirectory() as tmp:
         audit = inspect_binaries(Path(tmp),runtime,{'architecture_and_imports':expected})
-    pk3 = {n:digest(b) for n,b in runtime.items() if n.lower().endswith('.pk3')}
-    assert pk3 and pk3==prior['unchanged_pk3']
+    assets = verified(base, prior)
+    assert assets.keys().isdisjoint(runtime)
+    pk3 = {n:digest(b) for n,b in assets.items()}
     out = Path('dist'); out.mkdir()
     src = name+'_Exact_Source'
     archive = out/(src+'.tar.gz')
@@ -72,12 +74,13 @@ def package():
         for n,b in exact.items():
             assert tar.extractfile(src+'/'+n).read()==b
     manifest = dict(status='CLEAN_PRODUCTION',production_tag=os.environ['TAG'],promotion_commit=os.environ['GITHUB_SHA'],promotion_run=int(os.environ['GITHUB_RUN_ID']),tested_build_run=51272000084,tested_build_commit=os.environ['ACCEPTED'],base_run=p.BASE_RUN,base_commit=p.BASE_COMMIT,base_zip_sha256=p.BASE_ZIP,runtime_recompiled=True,changed_runtime_files=[dll],runtime_files_sha256={n:digest(b) for n,b in runtime.items()},binary_and_import_audit=audit,unchanged_pk3=pk3,new_defaults=settings,source_paths_changed=sorted(p.CHANGED),patch_sha256=digest(patch.read_bytes()),source_index_sha256=digest(exact['SOURCE_SHA256SUMS.txt']),exact_source_sha256=digest(archive.read_bytes()),exact_source_asset=archive.name)
-    files = dict(runtime)
+    files = {**runtime, **assets}
     files['README_RU.md'] = files[report] = notes
     files['PRODUCTION_MANIFEST.json'] = (json.dumps(manifest,indent=2,sort_keys=True)+'\n').encode()
     files['SHA256SUMS.txt'] = checksum_index(files)
     target = out/(name+'_Win64.zip')
     write_zip(target,files,root=target.stem)
+    check_zip(target,target.stem,assets)
     assert unpack(target)==files
     for n in (report,'PRODUCTION_MANIFEST.json'):
         (out/n).write_bytes(files[n])
