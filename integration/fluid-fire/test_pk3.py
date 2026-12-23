@@ -1,5 +1,6 @@
 import json, unittest
 from pathlib import Path
+import package  # Set up the shared prepare module path as in production.py.
 from prepare import unpack
 from forest_pk3 import verified, check_zip, PATH, PIN
 
