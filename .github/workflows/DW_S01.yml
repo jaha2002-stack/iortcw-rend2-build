@@ -8,6 +8,11 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    env:
+      LIBGL_ALWAYS_SOFTWARE: '1'
+      EGL_PLATFORM: surfaceless
+      PYOPENGL_PLATFORM: egl
+      MESA_SHADER_CACHE_DISABLE: 'true'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -16,12 +21,36 @@ jobs:
       - run: bash integration/s01/base.sh
         env:
           GH_TOKEN: ${{ github.token }}
-      - run: |
-          jq -c 'keys,.promotion_run,.promotion_commit' incoming/PRODUCTION_MANIFEST.json
-          unzip -Z1 incoming/*zip | grep -Ei 'sha|rend2_x64|manifest'
-          cd source/SP/code/rend2
-          sed -n '641,731p' glsl/lightall_fp.glsl | paste -sd ' '
-          sed -n '39,81p' glsl/shadowmask_fp.glsl | grep -v 'shadow2D' | paste -sd ' '
-          grep -nE 'r_(dlightShadowFilter|shadowFilter)|GetShaderHeader|#version 1' tr_glsl.c tr_init.c
-          grep -inE 'shadowCube|shadowed|noshadow|shadowmapindex|shadowindex' tr_shade.c tr_scene.c | tail -20
-          grep -inE 'fire|torch' tr_scene.c | grep -iE 'light|shadow' | tail -12
+      - name: Apply to F061 and archive exact inputs
+        run: |
+          jq '.runtime_files_sha256|keys' incoming/PRODUCTION_MANIFEST.json
+          grep -nE 'FilterDlightShadow|DlightShadowParams|shadowSlot' source/SP/code/rend2/{glsl/*fp.glsl,tr_shade.c} | head -40
+          python3 integration/s01/apply.py
+          mkdir dist
+          (cd source && find . -type f ! -path ./SOURCE_SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SOURCE_SHA256SUMS.txt && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
+          tar czf dist/DarkWolf_S01_Exact_Source.tar.gz source
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 python3-opengl python3-numpy libegl1 libegl-mesa0 libgl1-mesa-dri glslang-tools
+      - name: Fire and Forest regressions
+        run: |
+          python3 -B integration/fluid-fire/test_pk3.py -v
+          python3 integration/fluid-fire/test061.py source
+          cc -std=c99 -Wall -Werror -I source/SP/code/rend2 integration/forest-shadow-grid/test.c -lm -o /tmp/grid
+          /tmp/grid
+          /usr/bin/python3 -B integration/forest-shadow-transition/test.py source
+          /usr/bin/python3 -B integration/sun-shadow-receiver-aa/test-receivers.py source
+          /usr/bin/python3 -B integration/sun-shadow-edge-aa/test-shadow-mask.py source
+          python3 -B integration/forcesun-transition/check.py source
+      - name: Win64 and runtime comparison
+        run: |
+          make -C source/SP -j4 release VERSION=1.51d-SP_DarkWolf-Lamp-Control-V12-Exact-Visible PLATFORM=mingw32 ARCH=x86_64 BUILD_CLIENT=1 BUILD_SERVER=0 BUILD_GAME_SO=1 BUILD_GAME_QVM=0 BUILD_BASEGAME=1 BUILD_RENDERER_REND2=1 USE_RENDERER_DLOPEN=1 CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix WINDRES=x86_64-w64-mingw32-windres > win64.log 2>&1 || { tail -50 win64.log; exit 1; }
+          x86_64-w64-mingw32-strip --strip-debug source/SP/build/release-mingw32-x86_64/renderer_sp_rend2_x64.dll
+          python3 integration/s01/package.py
+          (cd dist && sha256sum Dark* S01.json > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: S01-Test-Win64
+          path: dist/*
+          if-no-files-found: error
