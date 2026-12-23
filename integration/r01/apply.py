@@ -17,11 +17,12 @@ insert('tr_shader.c',4175,'stage = CollapseStagesToGLSL();','    DW_R01Stage(sta
 p=root/'tr_shader.c'
 s=p.read_bytes(); key=b'#include "tr_local.h"'
 assert s.count(key)==1
-# Insert after static shader declarations, ahead of FinishShader.
-import re
-m=re.search(rb'(?m)^static\s+shader_t\s*\*\s*FinishShader\s*\([^;]*?\)\s*\{',s)
-assert m
-p.write_bytes(s[:m.start()]+(here/'stage.h').read_bytes()+b'\n'+s[m.start():])
+# Fluid Fire compiles the entire selector-to-FinishShader span in isolation.
+selector=b'static qboolean DW_IsOrangeFlameSprite(const char *name) {'
+assert s.count(selector)==1
+pos=s.index(selector)
+assert pos < s.index(b'static shader_t *FinishShader( void ) {')
+p.write_bytes(s[:pos]+(here/'stage.h').read_bytes()+b'\n'+s[pos:])
 insert('tr_glsl.c',1478,'#define USE_LIGHT','''            if (r_dwSurfaceRelief->integer && r_normalMapping->integer)
                 Q_strcat(extradefines, 1024, "#define DW_R01\\n");''',True)
 f='glsl/lightall_fp.glsl'
