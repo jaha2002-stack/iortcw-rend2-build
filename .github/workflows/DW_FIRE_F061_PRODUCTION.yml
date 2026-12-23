@@ -78,41 +78,65 @@ jobs:
           if-no-files-found: error
   publish:
     needs: build
+    concurrency: f061-production-publish
     if: github.repository == 'jaha2002-stack/iortcw-rend2-build' && github.ref == 'refs/heads/release/dw-fluid-fire-f061-clean-20261223'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: read
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: promotion
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: F061-Clean-Production-Win64
           path: dist
-      - name: Create new draft, verify all assets and publish stable
+      - name: Resume verified F061 draft, verify all assets and publish stable
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eo pipefail
+          test "$(git -C promotion rev-parse HEAD)" = "$GITHUB_SHA"
           cd dist
           sha256sum -c SHA256SUMS.txt
           jq -e --arg sha "$GITHUB_SHA" --arg tag "$TAG" --argjson run "$GITHUB_RUN_ID" '.promotion_commit==$sha and .promotion_run==$run and .production_tag==$tag and .tested_build_run==51272000084 and .tested_build_commit==env.ACCEPTED and .unchanged_pk3=={"Main/zzzzzzz_dw_muzzle_flash_v2.pk3":"9469370921e894cdc9241bd29e1febd38a983256a15d08b336213bba2ccef147"} and .changed_runtime_files==["renderer_sp_rend2_x64.dll"] and .new_defaults=={"r_dwFluidFire":2,"r_dwFlameStream":1,"r_dwHeatHaze":1,"r_dwFluidFireDebug":0}' PRODUCTION_MANIFEST.json
           repo="repos/$GITHUB_REPOSITORY"
-          gh api "$repo/git/matching-refs/tags/$TAG" | jq -e 'length==0'
-          gh api --paginate --slurp "$repo/releases?per_page=100" | jq -e --arg tag "$TAG" 'all(.[][]; .tag_name!=$tag)'
+          api="$repo/releases/494229186"
           check_head() {
             gh api "$repo/git/ref/heads/$GITHUB_REF_NAME" | jq -e --arg sha "$GITHUB_SHA" '.object.sha==$sha and .ref==env.GITHUB_REF'
           }
+          check_draft() {
+            gh api "$api" | jq -e '.id==494229186 and .draft and (.prerelease|not) and .tag_name==env.TAG and .author.login=="github-actions[bot]" and .target_commitish==env.GITHUB_REF_NAME' >/dev/null
+          }
+          gh api "$repo/git/matching-refs/tags/$TAG" | jq -e 'length==0'
+          gh api --paginate --slurp "$repo/releases?per_page=100" | jq -e '[.[][]|select(.tag_name==env.TAG)|.id]==[494229186]'
           check_head
-          id=$(gh api -X POST "$repo/releases" -f tag_name="$TAG" -f target_commitish="$GITHUB_REF_NAME" -F draft=true -F prerelease=false -f name='DarkWolf Rend2 — Fluid Fire F06.1 Clean Production Win64' -F body=@PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md --jq .id)
-          api="$repo/releases/$id"
+          check_draft
+          gh api "$api" > "$RUNNER_TEMP/draft.json"
+          jq -e '(.assets|length)==5 and all(.assets[]; .state=="uploaded")' "$RUNNER_TEMP/draft.json"
+          for f in *; do
+            jq -e --arg name "$f" '[.assets[]|select(.name==$name)]|length==1' "$RUNNER_TEMP/draft.json"
+          done
           for f in *; do
             sum="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
-            gh api -X POST "https://uploads.github.com/$api/assets?name=$f" -H 'Content-Type: application/octet-stream' --input "$f" | jq -e --arg sum "$sum" '.state=="uploaded" and .digest==$sum'
+            old=$(jq -er --arg name "$f" '.assets[]|select(.name==$name)|.digest' "$RUNNER_TEMP/draft.json")
+            if [ "$old" != "$sum" ]; then
+              check_draft
+              asset=$(jq -er --arg name "$f" '.assets[]|select(.name==$name)|.id' "$RUNNER_TEMP/draft.json")
+              gh api -X DELETE "$repo/releases/assets/$asset"
+              gh api -X POST "https://uploads.github.com/$api/assets?name=$f" -H 'Content-Type: application/octet-stream' --input "$f" | jq -e --arg sum "$sum" '.state=="uploaded" and .digest==$sum'
+            fi
+            gh api "$api" | jq -e --arg name "$f" --arg sum "$sum" 'any(.assets[]; .name==$name and .state=="uploaded" and .digest==$sum)'
           done
-          gh api "$api" | jq -e '.draft and .target_commitish==env.GITHUB_REF_NAME and (.assets|length)==5'
+          check_draft
+          gh api -X PATCH "$api" -F body=@PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md | jq -e '.draft and .target_commitish==env.GITHUB_REF_NAME and (.assets|length)==5'
           check_head
-          gh api -X POST "$repo/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --jq .object.sha
+          gh api "$repo/git/matching-refs/tags/$TAG" | jq -e 'length==0'
+          git -C ../promotion push origin "$GITHUB_SHA:refs/tags/$TAG"
           gh api "$repo/git/ref/tags/$TAG" | jq -e --arg sha "$GITHUB_SHA" '.object.sha==$sha'
+          check_draft
           gh api -X PATCH "$api" -F draft=false -F prerelease=false -f make_latest=false --jq .html_url
           gh api "$api" | jq -e '(.draft|not) and (.prerelease|not) and (.assets|length)==5 and .tag_name==env.TAG'
           gh api "$repo/git/ref/tags/$TAG" | jq -e --arg sha "$GITHUB_SHA" '.object.sha==$sha'
