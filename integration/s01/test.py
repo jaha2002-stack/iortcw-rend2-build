@@ -16,15 +16,15 @@ with tarfile.open(next(Path('incoming').glob('*tar.gz'))) as t:
         kernel=active[start:active.index('\n}',start)+2]
         if sun:
             assert 'inner = 1.0 * texel' in kernel and 'outer = 2.0 * texel' in kernel
-            header='#define r_shadowMapSize 2048.0\n'
+            header='#version 150\n#define shadow2D texture\n#define r_shadowMapSize 2048.0\n'
         else:
             dense=kernel.split('return smoothResult')[0]
             assert dense.count('CompareDlightShadow(')==16 and dense.count('SampleDlightShadowCube(')==1
             assert '0.90 - 0.20 * contact' in dense
-            header='uniform vec4 u_DlightShadowParams; vec4 SampleDlightShadowCube(vec3 d); float DecodeDlightShadowDepth(vec3 d); float CompareDlightShadow(vec3 d,float z,float b);\n'
-        for level in range(3):
-            flags=['','#define USE_SHADOW_FILTER\n','#define USE_SHADOW_FILTER2\n'][level] if sun else f'#define r_dlightShadowFilter {level}\n'
-            shader='#version 120\n'+header+flags+kernel+'\nvoid main(){}\n'
+            header='#version 120\nuniform vec4 u_DlightShadowParams; vec4 SampleDlightShadowCube(vec3 d); float DecodeDlightShadowDepth(vec3 d); float CompareDlightShadow(vec3 d,float z,float b);\n'
+        sun_flags=['','#define USE_SHADOW_FILTER\n','#define USE_SHADOW_FILTER2\n','#define USE_SHADOW_FILTER\n#define USE_SHADOW_FILTER2\n']
+        for flags in (sun_flags if sun else [f'#define r_dlightShadowFilter {level}\n' for level in range(3)]):
+            shader=header+flags+kernel+'\nvoid main(){}\n'
             Path('/tmp/s01.frag').write_text(shader)
             subprocess.run(['glslangValidator','/tmp/s01.frag'],check=True)
         print('F06.1 off token parity and S01 isolated kernel syntax levels 0/1/2:',p)
