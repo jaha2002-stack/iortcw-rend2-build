@@ -1,4 +1,4 @@
-"""Pack the procedural flame test over Forest Clean Production."""
+"""Pack the hybrid flame test over Forest Clean Production."""
 import copy
 import json
 import os
@@ -14,11 +14,11 @@ BASE_RUN = 50035831601
 BASE_COMMIT = '2811c2b1c99c46a1907242c942e02c41a5054f48'
 BASE_ZIP = 'd0bc8be6e22ac574b0dbd37b9d5eb5b0d43f0b2939f2125c944f591843269440'
 BASE_INDEX = '6ecf29210f50e5606f4867c7e49d35cb1d98d9bf98dd81858b340a4b093d4410'
-NAME = 'DarkWolf_Rend2_Fluid_Fire_F021_Test_Win64'
-SOURCE_NAME = 'DarkWolf_Rend2_Fluid_Fire_F021_Exact_Source'
+NAME = 'DarkWolf_Rend2_Fluid_Fire_F06_Test_Win64'
+SOURCE_NAME = 'DarkWolf_Rend2_Fluid_Fire_F06_Exact_Source'
 RENDERER = 'renderer_sp_rend2_x64.dll'
 CHANGED = {f'SP/code/rend2/{name}' for name in (
-    'tr_init.c', 'tr_local.h', 'tr_glsl.c', 'tr_shade.c', 'tr_shader.c', 'glsl/generic_fp.glsl', 'glsl/generic_vp.glsl',
+    'tr_backend.c', 'tr_init.c', 'tr_local.h', 'tr_glsl.c', 'tr_shade.c', 'tr_shader.c', 'glsl/generic_fp.glsl', 'glsl/generic_vp.glsl',
 )}
 
 
@@ -65,7 +65,7 @@ def main():
     source_package = out / f'{SOURCE_NAME}.tar.gz'
     write_source_archive(source_package, exact, root=SOURCE_NAME)
     manifest = {
-        'status': 'FLUID_FIRE_F021_TEST',
+        'status': 'FLUID_FIRE_F06_TEST',
         'base_run': BASE_RUN,
         'base_commit': BASE_COMMIT,
         'base_zip_sha256': BASE_ZIP,
@@ -76,7 +76,7 @@ def main():
         'binary_and_import_audit': audit,
         'unchanged_pk3': {name: digest(data) for name, data in base.items() if name.endswith('.pk3')},
         'source_paths_changed': sorted(CHANGED),
-        'new_defaults': {'r_dwFluidFire': 0, 'r_dwFluidFireDebug': 0},
+        'new_defaults': {'r_dwFluidFire': 0, 'r_dwFluidFireDebug': 0, 'r_dwHeatHaze': 0, 'r_dwFlameStream': 1},
         'hardware_status': 'WAITING_FOR_HARDWARE_VALIDATION',
         'patch_sha256': digest(patch),
         'source_index_sha256': digest(exact['SOURCE_SHA256SUMS.txt']),

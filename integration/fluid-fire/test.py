@@ -62,3 +62,30 @@ with tempfile.TemporaryDirectory() as folder:
     exe = Path(folder) / 'classify'
     subprocess.run(['cc', '-std=c99', '-x', 'c', '-', '-o', exe], input=test, text=True, check=True)
     subprocess.run([exe], check=True)
+
+# Compile the exact stream selector separately from the static torch predicate.
+stream = code[code.index('static qboolean DW_IsOrangeFlameSprite(const char *name) {'):code.index('static shader_t *FinishShader( void ) {')]
+check = r'''
+#include <stdio.h>
+#include <assert.h>
+#include <strings.h>
+#define qboolean int
+#define qfalse 0
+#define qtrue 1
+#define Q_stricmpn strncasecmp
+''' + stream + r'''
+int main(void) {
+    char name[64];
+    for (int i=0; i<=46; ++i) {
+        snprintf(name,sizeof(name),"flamethrowerFire%d",i);
+        assert(DW_IsOrangeFlameSprite(name)==(i>=1 && i<=45));
+    }
+    assert(!DW_IsOrangeFlameSprite("flamethrowerFireStream"));
+    assert(!DW_IsOrangeFlameSprite("nozzleFlame1"));
+    assert(!DW_IsOrangeFlameSprite("flamethrowerFire12blue"));
+}
+'''
+with tempfile.TemporaryDirectory() as folder:
+    exe = Path(folder) / 'stream'
+    subprocess.run(['cc','-std=c99','-x','c','-','-o',exe],input=check,text=True,check=True)
+    subprocess.run([exe],check=True)

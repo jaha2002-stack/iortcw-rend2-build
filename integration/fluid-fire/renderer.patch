@@ -1,18 +1,20 @@
 diff --git a/SP/code/rend2/glsl/generic_fp.glsl b/SP/code/rend2/glsl/generic_fp.glsl
-index 8956296..74efd72 100644
+index 8956296..91e5a66 100644
 --- a/SP/code/rend2/glsl/generic_fp.glsl
 +++ b/SP/code/rend2/glsl/generic_fp.glsl
-@@ -4,6 +4,9 @@
+@@ -4,6 +4,11 @@
  uniform sampler2D u_DiffuseMap;
  uniform sampler2D u_ScreenDepthMap;
  
 +#ifdef DW_FLAME_FLOW
 +uniform vec3 u_FlameFlow;
++uniform sampler2D u_SpecularMap;
++uniform vec4 u_LocalViewRect;
 +#endif
  uniform int       u_AlphaTest;
  uniform vec4      u_ViewInfo;
  uniform vec2      u_InvTexRes;
-@@ -21,7 +24,31 @@ float FST1LinearDepth(float rawDepth)
+@@ -21,7 +26,47 @@ float FST1LinearDepth(float rawDepth)
  
  void main()
  {
@@ -32,11 +34,27 @@ index 8956296..74efd72 100644
 +		float lift = sin(uv.y * 14.0 + 6.3*t + roll);
 +		drift = vec2(0.135*roll + 0.046*curl, 0.095*lift);
 +	}
-+	vec2 border = 0.85 * min(uv, 1.0 - uv);
++	bool stream=u_FlameFlow.y<0.;
++    vec2 radial=uv-.5;
++    if(stream) {
++        weight=edge.x*edge.y;
++        drift=radial*(.14*roll+.11*curl)+vec2(-radial.y,radial.x)*.19*curl;
++    }
++    vec4 gas=vec4(0.);
++    if(u_LocalViewRect.x>.5) {
++        gas=texture2D(u_SpecularMap,vec2(uv.x,height));
++        drift=.42*drift+vec2(-.29*gas.x,.115*gas.y);
++        if(stream) drift+=vec2(-radial.y,radial.x)*gas.w*.32;
++    }
++    vec2 border = 0.85 * min(uv, 1.0 - uv);
 +	vec4 color = texture2D(u_DiffuseMap, var_DiffuseTex + clamp(weight * drift, -border, border));
 +	float core = smoothstep(0.18, 0.88, color.r * color.a);
 +	color.rgb *= 1.0 + weight * (core - 0.5) * 0.22 * (1.0 - clamp(color.rgb, 0.0, 1.0));
-+	if (u_FlameFlow.z > 0.5)
++	if(u_LocalViewRect.x>.5) {
++        color.rgb*=1.+weight*(gas.z*.45-gas.w*.19);
++        if(u_FlameFlow.z==2.) color.rgb=vec3(gas.z,gas.w,abs(gas.x));
++    }
++    if (u_FlameFlow.z == 1.)
 +		color.rgb = vec3(0.0, color.r, color.r);
 +#else
  	vec4 color  = texture2D(u_DiffuseMap, var_DiffuseTex);
@@ -45,7 +63,7 @@ index 8956296..74efd72 100644
  	float alpha = color.a * var_Color.a;
  	if (u_AlphaTest == 1)
 diff --git a/SP/code/rend2/glsl/generic_vp.glsl b/SP/code/rend2/glsl/generic_vp.glsl
-index 55d5fe6..99fa4e7 100644
+index 55d5fe6..58c7488 100644
 --- a/SP/code/rend2/glsl/generic_vp.glsl
 +++ b/SP/code/rend2/glsl/generic_vp.glsl
 @@ -1,3 +1,6 @@
@@ -60,11 +78,11 @@ index 55d5fe6..99fa4e7 100644
  #endif
  
 +	#ifdef DW_FLAME_FLOW
-+	// Escape1 wall torch: two intersecting cards, about 16 wide by 44 high.
++	// Verified xflame torch cards. Keep UV seams at the base anchored.
 +	// Use matching world-space deflection on both layers. Never move the base.
 +	if (u_FlameFlow.y > 1.25)
 +	{
-+		float tip = 1.0 - smoothstep(0.15, 0.82, attr_TexCoord0.t);
++		float tip = 1.0 - smoothstep(0.15, 0.82, attr_TexCoord0.t > 1.05 ? fract(attr_TexCoord0.t) : attr_TexCoord0.t);
 +		float phase = dot(position.xy, vec2(0.0037, 0.0049));
 +		float t = u_FlameFlow.x;
 +		float gust = sin(3.7*t + phase + 0.75*sin(1.9*t));
@@ -78,8 +96,176 @@ index 55d5fe6..99fa4e7 100644
  	gl_Position = u_ModelViewProjectionMatrix * vec4(position, 1.0);
  
  #if defined(USE_TCGEN)
+diff --git a/SP/code/rend2/tr_backend.c b/SP/code/rend2/tr_backend.c
+index 27687d1..c53e0ef 100644
+--- a/SP/code/rend2/tr_backend.c
++++ b/SP/code/rend2/tr_backend.c
+@@ -2336,6 +2336,147 @@ static qboolean RB_NorwayFogActive(void)
+ 
+ #include "tr_forest_shadow_trace.inc"
+ 
++// Renderer-owned targets follow the regular image/FBO shutdown path.
++extern FBO_t *FBO_Create(const char *, int, int);
++extern qboolean R_CheckFBO(const FBO_t *);
++static FBO_t *DW_FireTarget(const char *name,int w,int h,int format)
++{
++    FBO_t *target;
++    image_t *img;
++    if(tr.numFBOs>=MAX_FBOS || tr.numImages>=MAX_DRAWIMAGES ||
++        w>glRefConfig.maxRenderbufferSize || h>glRefConfig.maxRenderbufferSize) return NULL;
++    img=R_CreateImage(name,NULL,w,h,IMGTYPE_COLORALPHA,IMGFLAG_NO_COMPRESSION|IMGFLAG_CLAMPTOEDGE,format);
++    if(!img || img->uploadWidth!=w || img->uploadHeight!=h) return NULL;
++    target=FBO_Create(name,w,h);
++    FBO_AttachImage(target,img,GL_COLOR_ATTACHMENT0,0);
++    return R_CheckFBO(target)?target:NULL;
++}
++
++static void DW_FireStep(float t,int reset)
++{
++    FBO_t **f=tr.fireTargets;
++    int i;
++    vec4_t args={0,t,reset,1.f/30.f};
++    // State 0 -> advected state 1 -> pressure Jacobi 2/3 -> projected state 0.
++    for(i=0;i<8;i++) {
++        int dst=i==0?1:i==7?0:2+(i&1);
++        args[0]=i==0?0:i==7?2:1;
++        args[2]=i==0?reset:i==1;
++        GL_BindToTMU(i<=1?tr.whiteImage:f[i==7?2:2+((i+1)&1)]->colorImage[0],TB_NORMALMAP);
++        FBO_BlitFromTexture(f[i?1:0]->colorImage[0],
++            NULL,NULL,f[dst],NULL,&tr.fireSolve,args,GLS_DEPTHTEST_DISABLE);
++    }
++}
++
++static void DW_HeatSource(srfBspSurface_t *b)
++{
++    int i;
++    vec3_t lo,hi,p;
++    vec4_t eye,clip;
++    float x,y,r,height;
++    viewParms_t *v=&backEnd.viewParms;
++    if(!b->verts || b->numVerts<3 || b->numVerts>64) return;
++    ClearBounds(lo,hi);
++    for(i=0;i<b->numVerts;i++) AddPointToBounds(b->verts[i].xyz,lo,hi);
++    height=hi[2]-lo[2];
++    if(height<5 || height>160) return;
++    VectorAdd(lo,hi,p);
++    VectorScale(p,.5f,p);
++    p[2]+=.62f*height;
++    R_TransformModelToClip(p,v->world.modelMatrix,v->projectionMatrix,eye,clip);
++    if(clip[3]<height*.8f || clip[2]>=clip[3]) return;
++    x=.5f*(1+clip[0]/clip[3])*v->viewportWidth;
++    y=.5f*(1+clip[1]/clip[3])*v->viewportHeight;
++    r=.31f*height*fabsf(v->projectionMatrix[5])*v->viewportHeight/clip[3];
++    if(r<5 || x<0 || y<0 || x>v->viewportWidth || y>v->viewportHeight) return;
++    for(i=0;i<4;i++) {
++        float *s=tr.firePlumes+4*i;
++        if(s[2]>0 && fabsf(s[0]-x)+fabsf(s[1]-y)<.3f*r) return;
++        if(!s[2]) { VectorSet4(s,x,y,r,.5f+.5f*clip[2]/clip[3]); return; }
++    }
++}
++
++static void DW_FirePrepare(const drawSurfsCommand_t *cmd)
++{
++    int i,steps=0,now=backEnd.refdef.time;
++    qboolean active=qfalse;
++    viewParms_t *v=&backEnd.viewParms;
++    if(v->targetFbo || v->isPortal || v->isMirror ||
++       (v->flags&(VPF_DEPTHSHADOW|VPF_SHADOWMAP|VPF_ORTHOGRAPHIC)) ||
++       (backEnd.refdef.rdflags&(RDF_NOWORLDMODEL|RDF_SKYBOXPORTAL|RDF_DRAWINGSKY|RDF_SNOOPERVIEW))) return;
++    tr.fireReady=qfalse;
++    Com_Memset(tr.firePlumes,0,sizeof(tr.firePlumes));
++    if((r_dwFluidFire->integer<2 && !r_dwHeatHaze->integer) || !tr.renderFbo || r_externalGLSL->integer) return;
++    tr.fireView=v->frameCount;
++    for(i=0;i<cmd->numDrawSurfs;i++) {
++        drawSurf_t *ds=&cmd->drawSurfs[i];
++        shader_t *s;
++        int e,f,d,p,a;
++        R_DecomposeSort(ds->sort,&e,&s,&f,&d,&p,&a);
++        if(!s || !s->flameClass || (s->flameClass==3 && !r_dwFlameStream->integer)) continue;
++        active=qtrue;
++        if(!r_dwHeatHaze->integer) break;
++        if(s->flameClass==1 && e==REFENTITYNUM_WORLD && ds->surface && *ds->surface==SF_FACE)
++            DW_HeatSource((srfBspSurface_t *)ds->surface);
++    }
++    if(!active || r_dwFluidFire->integer<2 || tr.fireFailed) return;
++    if(!tr.fireTargets[0]) {
++        if(!glRefConfig.textureFloat || !tr.fireSolve.program || tr.numFBOs+4>MAX_FBOS || tr.numImages+4>MAX_DRAWIMAGES)
++            goto fallback;
++        for(i=0;i<4;i++) {
++            tr.fireTargets[i]=DW_FireTarget(va("_dwFire%d",i),64,64,GL_RGBA16F_ARB);
++            if(!tr.fireTargets[i]) goto fallback;
++        }
++    }
++    if(!tr.fireValid || now<tr.fireTime || now-tr.fireTime>300 || tr.fireWorld!=tr.world) {
++        tr.fireWorld=tr.world;
++        tr.fireTime=now;
++        DW_FireStep(now*.001f,1);
++        tr.fireValid=qtrue;
++        steps++;
++    } else {
++        while(now-tr.fireTime>=33 && steps<2) {
++            tr.fireTime+=33;
++            DW_FireStep(tr.fireTime*.001f,0);
++            steps++;
++        }
++        if(now-tr.fireTime>=33) tr.fireTime=now;
++    }
++    tr.fireReady=qtrue;
++    if(r_dwFluidFireDebug->integer==4 && !(v->frameCount%16))
++        ri.Printf(PRINT_ALL,"DW fire field=64 steps=%d frame=%d\n",steps,v->frameCount);
++    return;
++fallback:
++    tr.fireFailed=qtrue;
++    ri.Printf(PRINT_WARNING,"DW fire: GPU field unavailable, procedural fallback\n");
++}
++
++static void DW_HeatComposite(FBO_t *src)
++{
++    viewParms_t *v=&backEnd.viewParms;
++    vec4_t args={0,backEnd.refdef.floatTime,r_dwFluidFireDebug->integer==3,0};
++    if(!r_dwHeatHaze->integer || !tr.firePlumes[2] || tr.fireView!=v->frameCount ||
++        !src || !tr.renderDepthImage || !tr.renderImage || !tr.fireHeat.program || tr.heatFailed ||
++        v->targetFbo || v->isPortal || v->isMirror || v->viewportX || v->viewportY ||
++        v->viewportWidth!=src->width || v->viewportHeight!=src->height ||
++        src->colorImage[0]!=tr.renderImage || !glRefConfig.framebufferBlit) return;
++    if(!tr.heatTarget) {
++        tr.heatTarget=DW_FireTarget("_dwHeat",src->width,src->height,tr.renderImage->internalFormat);
++        if(!tr.heatTarget) {
++            tr.heatFailed=qtrue;
++            ri.Printf(PRINT_WARNING,"DW heat: target unavailable\n");
++            return;
++        }
++    }
++    GLSL_BindProgram(&tr.fireHeat);
++    GLSL_SetUniformMat4(&tr.fireHeat,UNIFORM_MODELMATRIX,tr.firePlumes);
++    GL_BindToTMU(tr.renderDepthImage,TB_NORMALMAP);
++    FBO_BlitFromTexture(tr.renderImage,NULL,NULL,tr.heatTarget,NULL,&tr.fireHeat,args,GLS_DEPTHTEST_DISABLE);
++    FBO_FastBlit(tr.heatTarget,NULL,src,NULL,GL_COLOR_BUFFER_BIT,GL_NEAREST);
++    if(r_dwFluidFireDebug->integer>=3 && !(v->frameCount%16))
++        ri.Printf(PRINT_ALL,"DW heat frame=%d passes=1 radius=%.1f\n",v->frameCount,tr.firePlumes[2]);
++}
++
+ const void	*RB_DrawSurfs( const void *data ) {
+     static backEndState_t dwPlanarSavedBackend;
+ 	const drawSurfsCommand_t	*cmd;
+@@ -2439,6 +2580,7 @@ const void	*RB_DrawSurfs( const void *data ) {
+ 	// clear the z buffer, set the modelview, etc
+ 	if (traceWorld)
+ 		worldPerf = DwPerfBegin(DW_PERF_WORLD_SETUP, qfalse);
++	DW_FirePrepare(cmd);
+ 	RB_BeginDrawingView ();
+ 	if (traceWorld)
+ 		DwPerfEnd(worldPerf);
+@@ -10682,6 +10824,7 @@ const void *RB_PostProcess(const void *data)
+ 	dstBox[2] = backEnd.viewParms.viewportWidth;
+ 	dstBox[3] = backEnd.viewParms.viewportHeight;
+ 
++	DW_HeatComposite(srcFbo);
+ 	RB_ForestShadowColorStage(srcFbo, "world");
+ 	RB_USLRDRootCauseBeginFrameSample(srcFbo, dstBox);
+ 	perf = DwPerfBegin(DW_PERF_GI, qtrue);
 diff --git a/SP/code/rend2/tr_glsl.c b/SP/code/rend2/tr_glsl.c
-index 64032b6..618bdf7 100644
+index 64032b6..954d638 100644
 --- a/SP/code/rend2/tr_glsl.c
 +++ b/SP/code/rend2/tr_glsl.c
 @@ -158,6 +158,7 @@ static uniformInfo_t uniformsInfo[] =
@@ -109,7 +295,7 @@ index 64032b6..618bdf7 100644
  void GLSL_InitGPUShaders(void)
  {
  	int             startTime, endTime;
-@@ -1185,6 +1198,25 @@ void GLSL_InitGPUShaders(void)
+@@ -1185,12 +1198,113 @@ void GLSL_InitGPUShaders(void)
  
  		GLSL_FinishGPUShader(&tr.genericShader[i]);
  
@@ -124,6 +310,7 @@ index 64032b6..618bdf7 100644
 +				qtrue, fallbackShader_generic_vp, fallbackShader_generic_fp, qtrue))
 +			{
 +				GLSL_InitUniforms(flow);
++                GLSL_SetUniformInt(flow,UNIFORM_SPECULARMAP,TB_SPECULARMAP);
 +				GLSL_SetUniformInt(flow, UNIFORM_DIFFUSEMAP, TB_DIFFUSEMAP);
 +				GLSL_SetUniformInt(flow, UNIFORM_SCREENDEPTHMAP, TB_NORMALMAP);
 +				GLSL_FinishGPUShader(flow);
@@ -135,40 +322,134 @@ index 64032b6..618bdf7 100644
  		numGenShaders++;
  	}
  
-@@ -1932,6 +1964,8 @@ void GLSL_ShutdownGPUShaders(void)
+ 
+ 	attribs = ATTR_POSITION | ATTR_TEXCOORD;
+ 
++	    if (!r_externalGLSL->integer && GLSL_InitGPUShaderInternal(&tr.fireSolve,"dwfluid",
++        ATTR_POSITION|ATTR_TEXCOORD,qtrue,"",qtrue,fallbackShader_texturecolor_vp,
++        "uniform sampler2D u_TextureMap;\n"
++        "uniform sampler2D u_ScreenDepthMap;\n"
++        "uniform vec2 u_InvTexRes;\n"
++        "uniform vec4 u_Color; // pass, time, reset, dt\n"
++        "vec4 state(vec2 p) { return texture2D(u_TextureMap,p); }\n"
++        "float pressure(vec2 p) { return texture2D(u_ScreenDepthMap,p).r; }\n"
++        "void main() {\n"
++        "    vec2 h=u_InvTexRes, x=vec2(h.x,0.), y=vec2(0.,h.y);\n"
++        "    vec2 p=gl_FragCoord.xy*h;\n"
++        "    float t=u_Color.y, dt=u_Color.w;\n"
++        "    if (u_Color.x < 0.5) {\n"
++        "        vec4 v=vec4(0.);\n"
++        "        if(u_Color.z < 0.5) {\n"
++        "            vec2 old=p-dt*state(p).xy;\n"
++        "            v=state(clamp(old,h,1.-h));\n"
++        "            if(old.y<0.) v=vec4(0.);\n"
++        "        }\n"
++        "        float center=.5+.048*sin(5.*t)+.035*sin(9.*t);\n"
++        "        vec2 q=(p-vec2(center,.09))*vec2(6.,12.);\n"
++        "        float fuel=exp(-dot(q,q))*(.86+.14*sin(t*17.));\n"
++        "        v.zw=max(v.zw*exp(-dt*vec2(1.35,1.05)),vec2(fuel));\n"
++        "        float w=sin(14.*p.y-10.*t+sin(12.*p.x+4.*t));\n"
++        "        v.xy+=dt*vec2(2.2*w*v.w+(0.5-p.x)*1.3,4.6*v.z-.16*v.w);\n"
++        "        v.y=max(v.y,.92*fuel);\n"
++        "        v.xy*=exp(-dt*1.1);\n"
++        "        v*=smoothstep(0.,.07,min(p.x,1.-p.x))*smoothstep(0.,.05,1.-p.y);\n"
++        "        gl_FragColor=clamp(v,vec4(-1.,-1.,0.,0.),vec4(1.,1.6,1.,1.));\n"
++        "    } else if(u_Color.x < 1.5) {\n"
++        "        float div=.5*(state(p+x).x-state(p-x).x+state(p+y).y-state(p-y).y);\n"
++        "        float sum=0.;\n"
++        "        if(u_Color.z<.5) sum=pressure(p+x)+pressure(p-x)+pressure(p+y)+pressure(p-y);\n"
++        "        gl_FragColor=vec4(.25*(sum-div),0.,0.,1.);\n"
++        "    } else {\n"
++        "        vec4 v=state(p);\n"
++        "        v.xy-=.5*vec2(pressure(p+x)-pressure(p-x),pressure(p+y)-pressure(p-y));\n"
++        "        gl_FragColor=v;\n"
++        "    }\n"
++        "}\n", qtrue)) {
++        GLSL_InitUniforms(&tr.fireSolve);
++        GLSL_SetUniformInt(&tr.fireSolve,UNIFORM_TEXTUREMAP,TB_COLORMAP);
++        GLSL_SetUniformInt(&tr.fireSolve,UNIFORM_SCREENDEPTHMAP,TB_NORMALMAP);
++        GLSL_FinishGPUShader(&tr.fireSolve);
++    }
++    if (!r_externalGLSL->integer && GLSL_InitGPUShaderInternal(&tr.fireHeat,"dwheat",
++        ATTR_POSITION|ATTR_TEXCOORD,qtrue,"",qtrue,fallbackShader_texturecolor_vp,
++        "uniform sampler2D u_TextureMap;\n"
++        "uniform sampler2D u_ScreenDepthMap;\n"
++        "uniform vec2 u_InvTexRes;\n"
++        "uniform mat4 u_ModelMatrix; // four projected plumes, xy center, z radius, w depth\n"
++        "uniform vec4 u_Color;\n"
++        "void main() {\n"
++        "    vec2 pixel=gl_FragCoord.xy, uv=pixel*u_InvTexRes;\n"
++        "    float depth=texture2D(u_ScreenDepthMap,uv).r;\n"
++        "    float mask=0., limit=0.;\n"
++        "    for(int i=0;i<4;i++) {\n"
++        "        vec4 s=u_ModelMatrix[i];\n"
++        "        if(s.z<1. || depth<s.w) continue;\n"
++        "        vec2 base=(s.xy-vec2(0.,1.05*s.z))*u_InvTexRes;\n"
++        "        if(base.y<0. || texture2D(u_ScreenDepthMap,base).r<s.w) continue;\n"
++        "        vec2 d=(pixel-s.xy)/vec2(s.z*.42,s.z);\n"
++        "        float a=1.-smoothstep(.08,1.,dot(d,d));\n"
++        "        if(a>mask) { mask=a; limit=s.w; }\n"
++        "    }\n"
++        "    float t=u_Color.y;\n"
++        "    vec2 wave=vec2(sin(pixel.y*.13-t*9.+sin(pixel.x*.06+t*3.)),\n"
++        "                   cos(pixel.x*.12+pixel.y*.07-t*6.));\n"
++        "    vec2 at=clamp(uv+wave*mask*vec2(2.5,1.4)*u_InvTexRes,u_InvTexRes*.5,1.-u_InvTexRes*.5);\n"
++        "    float sampleZ=texture2D(u_ScreenDepthMap,at).r;\n"
++        "    if(sampleZ<limit || abs(sampleZ-depth)>.12*max(.0002,1.-depth)) { at=uv; mask=0.; }\n"
++        "    vec4 c=texture2D(u_TextureMap,at);\n"
++        "    if(u_Color.z>.5) c.rgb=mix(c.rgb,vec3(1.,0.,.1),mask);\n"
++        "    gl_FragColor=c;\n"
++        "}\n", qtrue)) {
++        GLSL_InitUniforms(&tr.fireHeat);
++        GLSL_SetUniformInt(&tr.fireHeat,UNIFORM_TEXTUREMAP,TB_COLORMAP);
++        GLSL_SetUniformInt(&tr.fireHeat,UNIFORM_SCREENDEPTHMAP,TB_NORMALMAP);
++        GLSL_FinishGPUShader(&tr.fireHeat);
++    }
++
+ 	if (!GLSL_InitGPUShader(&tr.textureColorShader, "texturecolor", attribs, qtrue, extradefines, qtrue, fallbackShader_texturecolor_vp, fallbackShader_texturecolor_fp))
+ 	{
+ 		ri.Error(ERR_FATAL, "Could not load texturecolor shader!");
+@@ -1932,8 +2046,12 @@ void GLSL_ShutdownGPUShaders(void)
  
  	for ( i = 0; i < GENERICDEF_COUNT; i++)
  		GLSL_DeleteGPUShader(&tr.genericShader[i]);
 +	for (i = 0; i < ARRAY_LEN(tr.flameShader); ++i)
 +		GLSL_DeleteGPUShader(&tr.flameShader[i]);
  
- 	GLSL_DeleteGPUShader(&tr.textureColorShader);
+-	GLSL_DeleteGPUShader(&tr.textureColorShader);
++	GLSL_DeleteGPUShader(&tr.fireSolve);
++    GLSL_DeleteGPUShader(&tr.fireHeat);
++    GLSL_DeleteGPUShader(&tr.textureColorShader);
  	GLSL_DeleteGPUShader(&tr.pbrPrefilterShader);
+ 	GLSL_DeleteGPUShader(&tr.pbrBrdfLutShader);
+ 	GLSL_DeleteGPUShader(&tr.dlightDebugCubeShader);
 diff --git a/SP/code/rend2/tr_init.c b/SP/code/rend2/tr_init.c
-index f04a1a1..b41f4ce 100644
+index f04a1a1..9701340 100644
 --- a/SP/code/rend2/tr_init.c
 +++ b/SP/code/rend2/tr_init.c
 @@ -171,6 +171,7 @@ cvar_t  *r_ssgiEntityGuardMode;  // 0 v1.6, 1 symmetric 1 texel, 2 symmetric 2 t
  cvar_t  *r_ssgiEntityMaskMode;   // 0 opaque-only depth mask, 1 include all non-world sorts
  // REND2_FST_1_V1_1_SEMANTIC_FIRE_SMOKE_AUTOTEST
  cvar_t  *r_softParticles;
-+cvar_t *r_dwFluidFire, *r_dwFluidFireDebug;
++cvar_t *r_dwFluidFire, *r_dwFluidFireDebug, *r_dwHeatHaze, *r_dwFlameStream;
  cvar_t  *r_softParticleRange;
  // REND2_FST_1_V1_2_FIRE_SMOKE_RANGE_TUNING
  // REND2_FST_1_V1_3_PRODUCTION_CANDIDATE
-@@ -1739,6 +1740,10 @@ void R_Register( void ) {
+@@ -1739,6 +1740,12 @@ void R_Register( void ) {
  
  	// REND2_FST_1_V1_1_SEMANTIC_FIRE_SMOKE_AUTOTEST
  	// Safe engine default is OFF. Runtime test toggles do not require vid_restart.
 +	r_dwFluidFire = ri.Cvar_Get("r_dwFluidFire", "0", CVAR_TEMP);
-+	ri.Cvar_CheckRange(r_dwFluidFire, 0, 1, qtrue);
++	ri.Cvar_CheckRange(r_dwFluidFire, 0, 2, qtrue);
 +	r_dwFluidFireDebug = ri.Cvar_Get("r_dwFluidFireDebug", "0", CVAR_TEMP);
-+	ri.Cvar_CheckRange(r_dwFluidFireDebug, 0, 1, qtrue);
++	ri.Cvar_CheckRange(r_dwFluidFireDebug, 0, 4, qtrue);
++    r_dwHeatHaze=ri.Cvar_Get("r_dwHeatHaze","0",CVAR_TEMP);
++    r_dwFlameStream=ri.Cvar_Get("r_dwFlameStream","1",CVAR_TEMP);
  	r_softParticles = ri.Cvar_Get( "r_softParticles", "1", CVAR_ARCHIVE );
  	ri.Cvar_CheckRange( r_softParticles, 0, 1, qtrue );
  	r_softParticleRange = ri.Cvar_Get( "r_softParticleRange", "24.0", CVAR_ARCHIVE );
 diff --git a/SP/code/rend2/tr_local.h b/SP/code/rend2/tr_local.h
-index 6dad2a5..7f122b7 100644
+index 6dad2a5..207c7ba 100644
 --- a/SP/code/rend2/tr_local.h
 +++ b/SP/code/rend2/tr_local.h
 @@ -580,6 +580,7 @@ typedef struct shader_s {
@@ -187,23 +468,28 @@ index 6dad2a5..7f122b7 100644
  	UNIFORM_VERTEXLERP,
  	UNIFORM_NORMALSCALE,
  	UNIFORM_SPECULARSCALE,
-@@ -1973,6 +1975,7 @@ typedef struct {
+@@ -1973,6 +1975,12 @@ typedef struct {
  	// GPU shader programs
  	//
  	shaderProgram_t genericShader[GENERICDEF_COUNT];
-+	shaderProgram_t flameShader[4];
++	shaderProgram_t flameShader[4], fireSolve, fireHeat;
++    FBO_t *fireTargets[4], *heatTarget;
++    world_t *fireWorld;
++    int fireView, fireTime;
++    qboolean fireValid, fireReady, fireFailed, heatFailed;
++    mat4_t firePlumes;
  	shaderProgram_t textureColorShader;
  	shaderProgram_t pbrPrefilterShader; // PBR V3.1 GPU GGX cubemap convolution
  	shaderProgram_t pbrBrdfLutShader;   // PBR V3.1 split-sum DFG integration
-@@ -2346,6 +2349,7 @@ extern  cvar_t  *r_ssgiEntityGuardMode;
+@@ -2346,6 +2354,7 @@ extern  cvar_t  *r_ssgiEntityGuardMode;
  extern  cvar_t  *r_ssgiEntityMaskMode;
  // REND2_FST_1_V1_1_SEMANTIC_FIRE_SMOKE_AUTOTEST
  extern  cvar_t  *r_softParticles;
-+extern  cvar_t *r_dwFluidFire, *r_dwFluidFireDebug;
++extern  cvar_t *r_dwFluidFire, *r_dwFluidFireDebug, *r_dwHeatHaze, *r_dwFlameStream;
  extern  cvar_t  *r_softParticleRange;
  // REND2_FST_1_V1_2_FIRE_SMOKE_RANGE_TUNING
  // REND2_FST_1_V1_3_PRODUCTION_CANDIDATE
-@@ -3317,6 +3321,7 @@ void GLSL_SetUniformVec4(shaderProgram_t *program, int uniformNum, const vec4_t
+@@ -3317,6 +3326,7 @@ void GLSL_SetUniformVec4(shaderProgram_t *program, int uniformNum, const vec4_t
  void GLSL_SetUniformMat4(shaderProgram_t *program, int uniformNum, const mat4_t matrix);
  void GLSL_SetUniformMat4BoneMatrix(shaderProgram_t *program, int uniformNum, /*const*/ mat4_t *matrix, int numMatricies);
  
@@ -212,7 +498,7 @@ index 6dad2a5..7f122b7 100644
  
  /*
 diff --git a/SP/code/rend2/tr_shade.c b/SP/code/rend2/tr_shade.c
-index 24fcad0..f09d870 100644
+index 24fcad0..cefb4bc 100644
 --- a/SP/code/rend2/tr_shade.c
 +++ b/SP/code/rend2/tr_shade.c
 @@ -1947,6 +1947,15 @@ static qboolean DW_WorldCutoutEntity(void)
@@ -239,11 +525,12 @@ index 24fcad0..f09d870 100644
  
  		if ( !pStage )
  		{
-@@ -2134,12 +2144,42 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
+@@ -2134,12 +2144,44 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
  			}
  
  			sp = GLSL_GetGenericShaderProgram(stage, glFog);
-+			if (r_dwFluidFire->integer && stage < 2 && input->shader->flameClass && DW_FlameMainView())
++			if (r_dwFluidFire->integer && stage < 2 && input->shader->flameClass &&
++                (input->shader->flameClass!=3 || r_dwFlameStream->integer) && DW_FlameMainView())
 +			{
 +				shaderProgram_t *flow = DW_FlameProgram(sp - tr.genericShader);
 +				if (flow && flow->program)
@@ -260,37 +547,39 @@ index 24fcad0..f09d870 100644
  		R_FST1ApplyGenericStage(pStage, sp);
 +		if (flame)
 +		{
-+			vec3_t params = { tess.shaderTime, flame == 2 ? 0.53f : 1.0f, r_dwFluidFireDebug->integer };
-+			if (!Q_stricmp(input->shader->name, "textures/sfx/xflame2_5000"))
-+				params[1] = 1.5f;
-+			GLSL_SetUniformVec3(sp, UNIFORM_FLAMEFLOW, params);
++			vec3_t params = { tess.shaderTime, flame==1 ? 1.5f : flame==2 ? .53f : -1.f, r_dwFluidFireDebug->integer };
++            vec4_t field = {tr.fireReady && r_dwFluidFire->integer==2,0,0,0};
++            GL_BindToTMU(field[0]?tr.fireTargets[0]->colorImage[0]:tr.whiteImage,TB_SPECULARMAP);
++            GLSL_SetUniformVec4(sp,UNIFORM_LOCALVIEWRECT,field);
++            GLSL_SetUniformVec3(sp, UNIFORM_FLAMEFLOW, params);
 +		}
 +		if (r_dwFluidFireDebug->integer && r_dwFluidFire->integer && !stage &&
 +			!(tr.frameCount % 16) && DW_FlameMainView() &&
-+			(R_FX9ProdIsLargeFireName(input->shader->name) || R_FX9ProdIsSmallFireName(input->shader->name)))
++			(R_FST1NamePrefix(input->shader->name,"flamethrowerFire") || R_FX9ProdIsLargeFireName(input->shader->name) || R_FX9ProdIsSmallFireName(input->shader->name)))
 +		{
 +			const char *reason = "unsupported material or stage";
 +			if (flame)
-+				reason = !Q_stricmp(input->shader->name, "textures/sfx/xflame2_5000") ? "tip+flow" : "flow";
++				reason = flame==1 ? "tip+flow" : flame==3 ? "stream" : "flow";
 +			else if (pStage->glslShaderGroup == tr.lightallShader)
 +				reason = "LightAll";
 +			else if (input->shader->flameClass)
 +				reason = "unavailable generic variant";
-+			ri.Printf(PRINT_ALL, "DW fire F02.1 frame=%d material=%s path=%s\n",
++			ri.Printf(PRINT_ALL, "DW fire F06 frame=%d material=%s path=%s\n",
 +				tr.frameCount, input->shader->name, reason);
 +		}
  		GLSL_SetUniformFloat(sp, UNIFORM_MAPLIGHTINGBAKEDSCALE, input->mapLightingBakedScale); // DARKWOLF_MAP_LIGHTING_OVERRIDE_V0_1_ESCAPE1_SURFACE_BATCH_PROOF
  
  		GLSL_SetUniformMat4(sp, UNIFORM_MODELVIEWPROJECTIONMATRIX, glState.modelviewProjection);
 diff --git a/SP/code/rend2/tr_shader.c b/SP/code/rend2/tr_shader.c
-index 334e379..b4e381e 100644
+index 334e379..7352ee1 100644
 --- a/SP/code/rend2/tr_shader.c
 +++ b/SP/code/rend2/tr_shader.c
-@@ -3642,6 +3642,57 @@ static void SortNewShader( void ) {
+@@ -3642,6 +3642,58 @@ static void SortNewShader( void ) {
  GeneratePermanentShader
  ====================
  */
 +// Validate the final material once, after stage collapse and image resolution.
++static qboolean DW_IsOrangeFlameSprite(const char *name);
 +static int DW_FlameClass(const shader_t *material)
 +{
 +	static const char *const torches[] = {
@@ -344,11 +633,18 @@ index 334e379..b4e381e 100644
  static shader_t *GeneratePermanentShader( void ) {
  	shader_t	*newShader;
  	int			i, b;
-@@ -3698,6 +3749,7 @@ static shader_t *GeneratePermanentShader( void ) {
+@@ -3698,6 +3750,14 @@ static shader_t *GeneratePermanentShader( void ) {
  	newShader->next = hashTable[hash];
  	hashTable[hash] = newShader;
  
 +	newShader->flameClass = DW_FlameClass(newShader);
++    if (DW_IsOrangeFlameSprite(newShader->name) && newShader->numUnfoggedPasses==1) {
++        shaderStage_t *st=newShader->stages[0];
++        if(st && (!st->glslShaderGroup || st->glslShaderGroup==tr.lightallShader) && st->rgbGen==CGEN_VERTEX &&
++           (st->stateBits & (GLS_SRCBLEND_BITS|GLS_DSTBLEND_BITS|GLS_ATEST_BITS))==
++           (GLS_SRCBLEND_ONE|GLS_DSTBLEND_ONE_MINUS_SRC_COLOR))
++            newShader->flameClass=3;
++    }
  	return newShader;
  }
  
