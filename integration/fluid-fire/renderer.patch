@@ -1,5 +1,5 @@
 diff --git a/SP/code/rend2/glsl/generic_fp.glsl b/SP/code/rend2/glsl/generic_fp.glsl
-index 8956296..618d4fe 100644
+index 8956296..74efd72 100644
 --- a/SP/code/rend2/glsl/generic_fp.glsl
 +++ b/SP/code/rend2/glsl/generic_fp.glsl
 @@ -4,6 +4,9 @@
@@ -12,7 +12,7 @@ index 8956296..618d4fe 100644
  uniform int       u_AlphaTest;
  uniform vec4      u_ViewInfo;
  uniform vec2      u_InvTexRes;
-@@ -21,7 +24,24 @@ float FST1LinearDepth(float rawDepth)
+@@ -21,7 +24,31 @@ float FST1LinearDepth(float rawDepth)
  
  void main()
  {
@@ -22,11 +22,18 @@ index 8956296..618d4fe 100644
 +	float t = u_FlameFlow.x;
 +	vec2 edge = smoothstep(vec2(0.0), vec2(0.15), min(uv, 1.0 - uv));
 +	float height = 1.0 - clamp(uv.y, 0.0, 1.0);
-+	float weight = edge.x * edge.y * height * u_FlameFlow.y;
++	float weight = edge.x * edge.y * height * min(u_FlameFlow.y, 1.0);
 +	float roll = sin(uv.y * 11.0 + t * 5.3 + 1.1 * sin(t * 2.1 + uv.x * 5.0));
 +	float curl = sin(uv.y * 23.0 + t * 8.2 + uv.x * 9.0 + roll);
 +	vec2 drift = vec2(0.094 * roll + 0.046 * curl, 0.055 * curl * roll);
-+	vec4 color = texture2D(u_DiffuseMap, var_DiffuseTex + weight * drift);
++	// Limit the offset within each tile even at the crest of a wave.
++	if (u_FlameFlow.y > 1.25)
++	{
++		float lift = sin(uv.y * 14.0 + 6.3*t + roll);
++		drift = vec2(0.135*roll + 0.046*curl, 0.095*lift);
++	}
++	vec2 border = 0.85 * min(uv, 1.0 - uv);
++	vec4 color = texture2D(u_DiffuseMap, var_DiffuseTex + clamp(weight * drift, -border, border));
 +	float core = smoothstep(0.18, 0.88, color.r * color.a);
 +	color.rgb *= 1.0 + weight * (core - 0.5) * 0.22 * (1.0 - clamp(color.rgb, 0.0, 1.0));
 +	if (u_FlameFlow.z > 0.5)
@@ -37,6 +44,40 @@ index 8956296..618d4fe 100644
  
  	float alpha = color.a * var_Color.a;
  	if (u_AlphaTest == 1)
+diff --git a/SP/code/rend2/glsl/generic_vp.glsl b/SP/code/rend2/glsl/generic_vp.glsl
+index 55d5fe6..99fa4e7 100644
+--- a/SP/code/rend2/glsl/generic_vp.glsl
++++ b/SP/code/rend2/glsl/generic_vp.glsl
+@@ -1,3 +1,6 @@
++#ifdef DW_FLAME_FLOW
++uniform vec3 u_FlameFlow;
++#endif
+ attribute vec3 attr_Position;
+ attribute vec3 attr_Normal;
+ 
+@@ -311,6 +314,22 @@ void main()
+ 	position = DeformPosition(position, normal, attr_TexCoord0.st);
+ #endif
+ 
++	#ifdef DW_FLAME_FLOW
++	// Escape1 wall torch: two intersecting cards, about 16 wide by 44 high.
++	// Use matching world-space deflection on both layers. Never move the base.
++	if (u_FlameFlow.y > 1.25)
++	{
++		float tip = 1.0 - smoothstep(0.15, 0.82, attr_TexCoord0.t);
++		float phase = dot(position.xy, vec2(0.0037, 0.0049));
++		float t = u_FlameFlow.x;
++		float gust = sin(3.7*t + phase + 0.75*sin(1.9*t));
++		float flutter = sin(8.3*t - phase + gust);
++		vec2 bend = vec2(5.8*gust + 1.8*flutter,
++			5.2*sin(4.1*t - phase + 0.6*flutter) + 1.6*gust);
++		position.xy += tip * bend;
++		position.z += tip * (3.0*flutter + 1.7*sin(5.1*t + phase));
++	}
++#endif
+ 	gl_Position = u_ModelViewProjectionMatrix * vec4(position, 1.0);
+ 
+ #if defined(USE_TCGEN)
 diff --git a/SP/code/rend2/tr_glsl.c b/SP/code/rend2/tr_glsl.c
 index 64032b6..618bdf7 100644
 --- a/SP/code/rend2/tr_glsl.c
@@ -171,7 +212,7 @@ index 6dad2a5..7f122b7 100644
  
  /*
 diff --git a/SP/code/rend2/tr_shade.c b/SP/code/rend2/tr_shade.c
-index 24fcad0..5588b85 100644
+index 24fcad0..f09d870 100644
 --- a/SP/code/rend2/tr_shade.c
 +++ b/SP/code/rend2/tr_shade.c
 @@ -1947,6 +1947,15 @@ static qboolean DW_WorldCutoutEntity(void)
@@ -198,7 +239,7 @@ index 24fcad0..5588b85 100644
  
  		if ( !pStage )
  		{
-@@ -2134,12 +2144,29 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
+@@ -2134,12 +2144,42 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
  			}
  
  			sp = GLSL_GetGenericShaderProgram(stage, glFog);
@@ -219,11 +260,24 @@ index 24fcad0..5588b85 100644
  		R_FST1ApplyGenericStage(pStage, sp);
 +		if (flame)
 +		{
-+			vec3_t params = { tess.shaderTime, flame == 1 ? 1.0f : 0.53f, r_dwFluidFireDebug->integer };
++			vec3_t params = { tess.shaderTime, flame == 2 ? 0.53f : 1.0f, r_dwFluidFireDebug->integer };
++			if (!Q_stricmp(input->shader->name, "textures/sfx/xflame2_5000"))
++				params[1] = 1.5f;
 +			GLSL_SetUniformVec3(sp, UNIFORM_FLAMEFLOW, params);
-+			if (r_dwFluidFireDebug->integer && !stage && !(tr.frameCount % 8))
-+				ri.Printf(PRINT_ALL, "DW fire frame=%d material=%s class=%d main generic\n",
-+					tr.frameCount, input->shader->name, flame);
++		}
++		if (r_dwFluidFireDebug->integer && r_dwFluidFire->integer && !stage &&
++			!(tr.frameCount % 16) && DW_FlameMainView() &&
++			(R_FX9ProdIsLargeFireName(input->shader->name) || R_FX9ProdIsSmallFireName(input->shader->name)))
++		{
++			const char *reason = "unsupported material or stage";
++			if (flame)
++				reason = !Q_stricmp(input->shader->name, "textures/sfx/xflame2_5000") ? "tip+flow" : "flow";
++			else if (pStage->glslShaderGroup == tr.lightallShader)
++				reason = "LightAll";
++			else if (input->shader->flameClass)
++				reason = "unavailable generic variant";
++			ri.Printf(PRINT_ALL, "DW fire F02.1 frame=%d material=%s path=%s\n",
++				tr.frameCount, input->shader->name, reason);
 +		}
  		GLSL_SetUniformFloat(sp, UNIFORM_MAPLIGHTINGBAKEDSCALE, input->mapLightingBakedScale); // DARKWOLF_MAP_LIGHTING_OVERRIDE_V0_1_ESCAPE1_SURFACE_BATCH_PROOF
  

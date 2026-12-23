@@ -14,11 +14,11 @@ BASE_RUN = 50035831601
 BASE_COMMIT = '2811c2b1c99c46a1907242c942e02c41a5054f48'
 BASE_ZIP = 'd0bc8be6e22ac574b0dbd37b9d5eb5b0d43f0b2939f2125c944f591843269440'
 BASE_INDEX = '6ecf29210f50e5606f4867c7e49d35cb1d98d9bf98dd81858b340a4b093d4410'
-NAME = 'DarkWolf_Rend2_Fluid_Fire_F02_Test_Win64'
-SOURCE_NAME = 'DarkWolf_Rend2_Fluid_Fire_F02_Exact_Source'
+NAME = 'DarkWolf_Rend2_Fluid_Fire_F021_Test_Win64'
+SOURCE_NAME = 'DarkWolf_Rend2_Fluid_Fire_F021_Exact_Source'
 RENDERER = 'renderer_sp_rend2_x64.dll'
 CHANGED = {f'SP/code/rend2/{name}' for name in (
-    'tr_init.c', 'tr_local.h', 'tr_glsl.c', 'tr_shade.c', 'tr_shader.c', 'glsl/generic_fp.glsl',
+    'tr_init.c', 'tr_local.h', 'tr_glsl.c', 'tr_shade.c', 'tr_shader.c', 'glsl/generic_fp.glsl', 'glsl/generic_vp.glsl',
 )}
 
 
@@ -48,10 +48,10 @@ def main():
     runtime[RENDERER] = (source / 'SP/build/release-mingw32-x86_64' / RENDERER).read_bytes()
     assert {name for name, data in runtime.items() if data != base[name]} == {RENDERER}
     assert b'r_dwFluidFireDebug' in runtime[RENDERER] and b'r_dwForestShadowFixedFootprint' in runtime[RENDERER]
-    for name in ('generic_fp', 'shadowmask_fp', 'shadowmask_vp', 'volumetricsun_fp', 'norwayfog_fp'):
+    for name in ('generic_fp', 'generic_vp', 'shadowmask_fp', 'shadowmask_vp', 'volumetricsun_fp', 'norwayfog_fp'):
         path = f'SP/code/rend2/glsl/{name}.glsl'
         shader = exact[path]
-        if name != 'generic_fp':
+        if name not in ('generic_fp', 'generic_vp'):
             assert digest(shader) == previous[path]
         assert b''.join(line.rstrip() + b'\n' for line in shader.splitlines()) in runtime[RENDERER], name
     inspect_configs({n: data for n, data in runtime.items() if not n.startswith('Main/DW_FOREST_SHADOW_FIX_')})
@@ -65,7 +65,7 @@ def main():
     source_package = out / f'{SOURCE_NAME}.tar.gz'
     write_source_archive(source_package, exact, root=SOURCE_NAME)
     manifest = {
-        'status': 'FLUID_FIRE_F02_TEST',
+        'status': 'FLUID_FIRE_F021_TEST',
         'base_run': BASE_RUN,
         'base_commit': BASE_COMMIT,
         'base_zip_sha256': BASE_ZIP,
