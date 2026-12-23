@@ -99,17 +99,23 @@ jobs:
           repo="repos/$GITHUB_REPOSITORY"
           gh api "$repo/git/matching-refs/tags/$TAG" | jq -e 'length==0'
           gh api --paginate --slurp "$repo/releases?per_page=100" | jq -e --arg tag "$TAG" 'all(.[][]; .tag_name!=$tag)'
-          id=$(gh api -X POST "$repo/releases" -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" -F draft=true -F prerelease=false -f name='DarkWolf Rend2 — Fluid Fire F06.1 Clean Production Win64' -F body=@PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md --jq .id)
+          check_head() {
+            gh api "$repo/git/ref/heads/$GITHUB_REF_NAME" | jq -e --arg sha "$GITHUB_SHA" '.object.sha==$sha and .ref==env.GITHUB_REF'
+          }
+          check_head
+          id=$(gh api -X POST "$repo/releases" -f tag_name="$TAG" -f target_commitish="$GITHUB_REF_NAME" -F draft=true -F prerelease=false -f name='DarkWolf Rend2 — Fluid Fire F06.1 Clean Production Win64' -F body=@PRODUCTION_RELEASE_FINALIZATION_REPORT_RU.md --jq .id)
           api="$repo/releases/$id"
           for f in *; do
             sum="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
             gh api -X POST "https://uploads.github.com/$api/assets?name=$f" -H 'Content-Type: application/octet-stream' --input "$f" | jq -e --arg sum "$sum" '.state=="uploaded" and .digest==$sum'
           done
-          gh api "$api" | jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish==$sha and (.assets|length)==5'
+          gh api "$api" | jq -e '.draft and .target_commitish==env.GITHUB_REF_NAME and (.assets|length)==5'
+          check_head
           gh api -X POST "$repo/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --jq .object.sha
           gh api "$repo/git/ref/tags/$TAG" | jq -e --arg sha "$GITHUB_SHA" '.object.sha==$sha'
           gh api -X PATCH "$api" -F draft=false -F prerelease=false -f make_latest=false --jq .html_url
-          gh api "$api" | jq -e '(.draft|not) and (.prerelease|not) and (.assets|length)==5'
+          gh api "$api" | jq -e '(.draft|not) and (.prerelease|not) and (.assets|length)==5 and .tag_name==env.TAG'
+          gh api "$repo/git/ref/tags/$TAG" | jq -e --arg sha "$GITHUB_SHA" '.object.sha==$sha'
           gh api "$api" --jq '.assets[] | [.browser_download_url,.digest] | @tsv'
           for f in *; do
             url=$(gh api "$api" | jq -er --arg name "$f" '.assets[] | select(.name==$name) | .browser_download_url')
