@@ -62,7 +62,7 @@ jobs:
           /usr/bin/python3 -B integration/sun-shadow-receiver-aa/test-receivers.py source
           /usr/bin/python3 -B integration/sun-shadow-edge-aa/test-shadow-mask.py source
           python3 -B integration/forcesun-transition/check.py source
-      - name: Repack only validated runtime files; compare all 32 bytesets
+      - name: Repack approved runtime and separate F06.1 PK3
         run: |
           set -euo pipefail
           mkdir dist
@@ -89,18 +89,22 @@ jobs:
           assert all(sha(old[n])==h for n,h in m['runtime_files_sha256'].items())
           assert [n for n in new if new[n]!=old[n]]==[dll]
           assert {n:sha(v) for n,v in new.items()}==t['runtime'],t['runtime']
-          pk={n:sha(v) for n,v in new.items() if n.lower().endswith('.pk3')}
+          pk={n:sha(v) for n,v in old.items() if n.lower().endswith('.pk3')}
           expected=json.JSONDecoder().raw_decode(P('f061.yml').read_text().split('.unchanged_pk3==',1)[1])[0]
           print('PK3 actual / pinned:',pk,expected)
           assert len(pk)==1 and pk==expected==m['unchanged_pk3']
-          assert len(new[next(iter(pk))])==97145
+          asset=next(iter(pk))
+          assert asset not in new and len(old[asset])==97145
           for marker in [b'r_dwUnifiedShadows',b'DW_S01',b'centreDepth']:
               assert marker in new[dll],marker
           stem='DarkWolf_Rend2_Unified_Shadow_Quality_S01_Clean_Production'; root=stem+'_Win64'; zpath=out/(root+'.zip')
-          with zipfile.ZipFile(zpath,'w') as z:
-              for n in sorted(new): z.writestr(zipfile.ZipInfo(root+'/'+n),new[n],compress_type=zipfile.ZIP_DEFLATED)
-          assert read(zpath)==new
-          print('DLL identical to test; 31 unchanged vs F06.1 including PK3',sha(new[dll]))
+          with zipfile.ZipFile(zpath,'w',zipfile.ZIP_DEFLATED) as z:
+              for n,v in sorted((new|{asset:old[asset]}).items()):
+                  z.writestr(zipfile.ZipInfo(root+'/'+n),v,compress_type=zipfile.ZIP_DEFLATED)
+          check=read(zpath)
+          assert {n:sha(v) for n,v in check.items() if n.lower().endswith('.pk3')}==expected
+          assert len(check)==33 and check.pop(asset)==old[asset] and check==new
+          print('DLL identical to test; 31 unchanged vs F06.1 plus separate PK3',sha(new[dll]))
           exact=out/(stem+'_Exact_Source.tar.gz'); shutil.copyfile(next(a.glob('*tar.gz')),exact)
           assert sha(exact.read_bytes())=='095a2dcd9fee9a0c51f791560a05a222e297d78d0300fd8425d7d1165185dd60'
           report=dict(production_tag=os.environ['TAG'],promotion_commit=os.environ['GITHUB_SHA'],promotion_run=int(os.environ['GITHUB_RUN_ID']),tested_build_commit=t['commit'],tested_build_run=51299598843,artifact=17649340093,test_zip_sha256=sha(next(a.glob('*.zip')).read_bytes()),exact_source_sha256=sha(exact.read_bytes()),win64_sha256=sha(zpath.read_bytes()),base_publication=51286639437,new_defaults=defaults,changed_runtime_files=[dll],unchanged_pk3=pk,runtime_files_sha256=t['runtime'])
