@@ -46,6 +46,8 @@ jobs:
           (cd source && sha256sum --quiet -c SOURCE_SHA256SUMS.txt)
           gh release download darkwolf-forest-shadow-clean-production-20261217 -p '*Clean_Production_Win64.zip' -O incoming/base.zip
           echo 'd0bc8be6e22ac574b0dbd37b9d5eb5b0d43f0b2939f2125c944f591843269440  incoming/base.zip' | sha256sum -c -
+          gh api repos/$GITHUB_REPOSITORY/git/blobs/50b99a0237f55ba61787b4a45cba516947978c9f --jq .content | base64 -d > f061.yml
+          test "$(git hash-object f061.yml)" = 50b99a0237f55ba61787b4a45cba516947978c9f
       - name: S01 Fire Forest PK3 regression gates on exact source
         run: |
           set -euo pipefail
@@ -83,14 +85,17 @@ jobs:
               assert re.search(r'"'+k+r'"\s*,\s*"'+str(v)+'"',src),k
               print(k,v)
           old=read(next(b.glob('*Win64.zip'))); new=read(next(a.glob('*Win64.zip')))
-          assert len(new)==32 and new.keys()==m['runtime_files_sha256'].keys()
+          assert len(new)==32 and new.keys()==m['runtime_files_sha256'].keys(),list(new)
           assert all(sha(old[n])==h for n,h in m['runtime_files_sha256'].items())
           assert [n for n in new if new[n]!=old[n]]==[dll]
-          assert {n:sha(v) for n,v in new.items()}==t['runtime']
+          assert {n:sha(v) for n,v in new.items()}==t['runtime'],t['runtime']
           pk={n:sha(v) for n,v in new.items() if n.lower().endswith('.pk3')}
-          assert pk=={'Main/zzzzzzz_dw_muzzle_flash_v2.pk3':'9469370921e894cdc9241bd29e1febd38a983256a15d08b336213bba2ccef147'}
+          expected=json.JSONDecoder().raw_decode(P('f061.yml').read_text().split('.unchanged_pk3==',1)[1])[0]
+          print('PK3 actual / pinned:',pk,expected)
+          assert len(pk)==1 and pk==expected==m['unchanged_pk3']
           assert len(new[next(iter(pk))])==97145
-          assert all(x in new[dll] for x in [b'r_dwUnifiedShadows',b'DW_S01',b'centreDepth'])
+          for marker in [b'r_dwUnifiedShadows',b'DW_S01',b'centreDepth']:
+              assert marker in new[dll],marker
           stem='DarkWolf_Rend2_Unified_Shadow_Quality_S01_Clean_Production'; root=stem+'_Win64'; zpath=out/(root+'.zip')
           with zipfile.ZipFile(zpath,'w') as z:
               for n in sorted(new): z.writestr(zipfile.ZipInfo(root+'/'+n),new[n],compress_type=zipfile.ZIP_DEFLATED)
@@ -115,8 +120,12 @@ jobs:
           repo=repos/$GITHUB_REPOSITORY
           gh api "$repo/git/ref/heads/$GITHUB_REF_NAME" | jq -e '.object.sha==env.GITHUB_SHA'
           gh api --paginate --slurp "$repo/releases?per_page=100" | jq -e '[.[][]|select(.tag_name==env.TAG)]|length==0'
-          gh api -X POST "$repo/git/refs" -f ref="refs/tags/$TAG" -f sha="$BASE" | jq -e '.object.sha==env.BASE'
-          gh release create "$TAG" --verify-tag --latest=false --title 'DarkWolf Rend2 — Unified Shadow Quality S01 Clean Production Win64' --notes-file README_RU.txt ./*
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            gh api "$repo/git/ref/tags/$TAG" | jq -e '.object.type=="commit" and .object.sha==env.BASE'
+          else
+            gh api -X POST "$repo/git/refs" -f ref="refs/tags/$TAG" -f sha="$BASE" | jq -e '.object.sha==env.BASE'
+          fi
+          gh release create "$TAG" --target "$BASE" --verify-tag --latest=false --title 'DarkWolf Rend2 — Unified Shadow Quality S01 Clean Production Win64' --notes-file README_RU.txt ./*
           gh api "$repo/git/ref/tags/$TAG" | jq -e '.object.type=="commit" and .object.sha==env.BASE'
           state=$RUNNER_TEMP/public.json
           gh api "$repo/releases/tags/$TAG" > "$state"
@@ -127,4 +136,5 @@ jobs:
             url=$(jq -er --arg f "$f" --arg sum "$sum" '.assets[]|select(.name==$f and .digest==$sum and .state=="uploaded")|.browser_download_url' "$state")
             curl -fsSL --retry 3 "$url" -o "$RUNNER_TEMP/$f"
             cmp "$f" "$RUNNER_TEMP/$f"
+            echo "Public cmp OK: $f $sum"
           done
